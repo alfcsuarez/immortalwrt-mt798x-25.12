@@ -1,44 +1,12 @@
 # wpa_supplicant config
 config WPA_RFKILL_SUPPORT
 	bool "Add rfkill support"
-	depends on PACKAGE_wpa-supplicant || \
-		   PACKAGE_wpa-supplicant-openssl || \
-		   PACKAGE_wpa-supplicant-wolfssl || \
-		   PACKAGE_wpa-supplicant-mesh-openssl || \
-		   PACKAGE_wpa-supplicant-mesh-wolfssl || \
-		   PACKAGE_wpa-supplicant-basic || \
-		   PACKAGE_wpa-supplicant-mini || \
-		   PACKAGE_wpa-supplicant-p2p || \
-		   PACKAGE_wpad || \
-		   PACKAGE_wpad-openssl || \
-		   PACKAGE_wpad-wolfssl || \
-		   PACKAGE_wpad-basic || \
-		   PACKAGE_wpad-basic-openssl || \
-		   PACKAGE_wpad-basic-wolfssl || \
-		   PACKAGE_wpad-mini || \
-		   PACKAGE_wpad-mesh-openssl || \
-		   PACKAGE_wpad-mesh-wolfssl
+	depends on PACKAGE_hostapd-common
 	default n
 
 config WPA_MSG_MIN_PRIORITY
 	int "Minimum debug message priority"
-	depends on PACKAGE_wpa-supplicant || \
-		   PACKAGE_wpa-supplicant-openssl || \
-		   PACKAGE_wpa-supplicant-wolfssl || \
-		   PACKAGE_wpa-supplicant-mesh-openssl || \
-		   PACKAGE_wpa-supplicant-mesh-wolfssl || \
-		   PACKAGE_wpa-supplicant-basic || \
-		   PACKAGE_wpa-supplicant-mini || \
-		   PACKAGE_wpa-supplicant-p2p || \
-		   PACKAGE_wpad || \
-		   PACKAGE_wpad-openssl || \
-		   PACKAGE_wpad-wolfssl || \
-		   PACKAGE_wpad-basic || \
-		   PACKAGE_wpad-basic-openssl || \
-		   PACKAGE_wpad-basic-wolfssl || \
-		   PACKAGE_wpad-mini || \
-		   PACKAGE_wpad-mesh-openssl || \
-		   PACKAGE_wpad-mesh-wolfssl
+	depends on PACKAGE_hostapd-common
 	default 3
 	help
 	  Useful values are:
@@ -63,6 +31,14 @@ config WPA_WOLFSSL
 	select WOLFSSL_HAS_SESSION_TICKET
 	select WOLFSSL_HAS_WPAS
 
+config HOSTAPD_MTK_VENDOR
+	bool "Use the MediaTek vendor hostapd command set" if PACKAGE_kmod-mt_wifi7 && !MTK_WIFI7_CFG80211_SUPPORT
+	default y if MTK_WIFI7_CFG80211_SUPPORT || (PACKAGE_kmod-mt_wifi7 && DRIVER_WEXT_SUPPORT)
+	help
+	  Select the matching daemon for MediaTek-specific control commands.
+	  The proprietary cfg80211 scripts require this protocol. The standard
+	  mtwifi-cfg image manages the radio through the MediaTek DAT driver.
+
 config DRIVER_WEXT_SUPPORT
 	bool
 	select KERNEL_WIRELESS_EXT
@@ -74,19 +50,23 @@ config DRIVER_11N_SUPPORT
 
 config DRIVER_11AC_SUPPORT
 	bool
-	default y
+	default y if PACKAGE_kmod-mt_wifi7
+	default n
 
 config DRIVER_11AX_SUPPORT
 	bool
-	default y
+	default y if PACKAGE_kmod-mt_wifi7
+	default n
 	select WPA_MBO_SUPPORT
 
 config DRIVER_11BE_SUPPORT
 	bool
-	default y
+	default y if PACKAGE_kmod-mt_wifi7
+	default n
 
 config WPA_ENABLE_WEP
 	bool "Enable support for unsecure and obsolete WEP"
+	depends on PACKAGE_hostapd-common
 	help
 	  Wired equivalent privacy (WEP) is an obsolete cryptographic data
 	  confidentiality algorithm that is not considered secure. It should not be used
@@ -96,12 +76,8 @@ config WPA_ENABLE_WEP
 
 config WPA_MBO_SUPPORT
 	bool "Multi Band Operation (Agile Multiband)"
-	default PACKAGE_wpa-supplicant || \
-		PACKAGE_wpa-supplicant-openssl || \
-		PACKAGE_wpa-supplicant-wolfssl || \
-		PACKAGE_wpad || \
-		PACKAGE_wpad-openssl || \
-		PACKAGE_wpad-wolfssl
+	depends on PACKAGE_hostapd-common
+	default y
 	help
 	  Multi Band Operation aka (Agile Multiband) enables features
 	  that facilitate efficient use of multiple frequency bands.

@@ -1,0 +1,50 @@
+Subject: [PATCH] mt76: support separate MediaTek WED TX ring addresses
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -69,6 +69,20 @@
+ #define MT_NPU_Q_RX(_n)		__MT_NPU_Q(MT76_WED_Q_RX, _n)
+ #define MT_NPU_Q_TXFREE(_n)	(FIELD_PREP(MT_QFLAG_WED_TYPE, MT76_WED_Q_TXFREE) | \
+ 				 FIELD_PREP(MT_QFLAG_WED_RING, _n))
++
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++/* WED 3.1 allows separate TX ring addresses on the two interfaces. */
++static inline void mt76_wed_set_tx_rings(struct mtk_wed_device *wed,
++					 u32 first, u32 second)
++{
++#ifdef mtk_wed_device_rro_3_1_rx_ring_setup
++	wed->wlan.wpdma_tx[0] = first;
++	wed->wlan.wpdma_tx[1] = second;
++#else
++	wed->wlan.wpdma_tx = first;
++#endif
++}
++#endif
+ 
+ struct mt76_dev;
+ struct mt76_phy;
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -658,8 +658,9 @@
+ 				       MT_INT_WED_MASK_CSR;
+ 		wed->wlan.wpdma_phys = pci_resource_start(pci_dev, 0) +
+ 				       MT_WFDMA_EXT_CSR_BASE;
+-		wed->wlan.wpdma_tx = pci_resource_start(pci_dev, 0) +
+-				     MT_TXQ_WED_RING_BASE;
++		mt76_wed_set_tx_rings(wed, pci_resource_start(pci_dev, 0) + MT_TXQ_WED_RING_BASE,
++				      pci_resource_start(pci_dev, 0) + MT_TXQ_WED_RING_BASE +
++				      sizeof(struct mt76_queue_regs));
+ 		wed->wlan.wpdma_txfree = pci_resource_start(pci_dev, 0) +
+ 					 MT_RXQ_WED_RING_BASE;
+ 		wed->wlan.wpdma_rx_glo = pci_resource_start(pci_dev, 0) +
+@@ -684,7 +685,9 @@
+ 		wed->wlan.phy_base = res->start;
+ 		wed->wlan.wpdma_int = res->start + MT_INT_SOURCE_CSR;
+ 		wed->wlan.wpdma_mask = res->start + MT_INT_MASK_CSR;
+-		wed->wlan.wpdma_tx = res->start + MT_TXQ_WED_RING_BASE;
++		mt76_wed_set_tx_rings(wed, res->start + MT_TXQ_WED_RING_BASE,
++				      res->start + MT_TXQ_WED_RING_BASE +
++				      sizeof(struct mt76_queue_regs));
+ 		wed->wlan.wpdma_txfree = res->start + MT_RXQ_WED_RING_BASE;
+ 		wed->wlan.wpdma_rx_glo = res->start + MT_WPDMA_GLO_CFG;
+ 		wed->wlan.wpdma_rx[0] = res->start + MT_RXQ_WED_DATA_RING_BASE;

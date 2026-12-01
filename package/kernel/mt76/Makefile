@@ -1,22 +1,23 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE=2
+PKG_RELEASE:=3
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
 
 PKG_SOURCE_URL:=https://github.com/openwrt/mt76
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_DATE:=2026-03-05
-PKG_SOURCE_VERSION:=9f95baf93a070692ed922a2fc57ef8bfde801c84
-PKG_MIRROR_HASH:=eaca371ec6f8d0f089d098a3f7fc8c5819aea090e05f4f3d9e8a9b2a2d4f2ff8
+PKG_SOURCE_DATE:=2026-03-19
+PKG_SOURCE_VERSION:=39c960c3ada558b4c2e7915772483d3731573d09
+PKG_MIRROR_HASH:=7a9f8ea21eee5324e6638ace627dd305b3650ae6ca86109317d9ee83702140eb
 
 PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
 PKG_USE_NINJA:=0
 PKG_BUILD_PARALLEL:=1
 
 PKG_CONFIG_DEPENDS += \
+	CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS \
 	CONFIG_PACKAGE_kmod-mt76-usb \
 	CONFIG_PACKAGE_kmod-mt76x02-common \
 	CONFIG_PACKAGE_kmod-mt76x0-common \
@@ -30,11 +31,30 @@ PKG_CONFIG_DEPENDS += \
 STAMP_CONFIGURED_DEPENDS := $(STAGING_DIR)/usr/include/mac80211-backport/backport/autoconf.h
 
 include $(INCLUDE_DIR)/kernel.mk
+MT76_PROFILE_PATCHES:=./patches-standard
+ifeq ($(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS),y)
+  PKG_RELEASE:=4
+  MT76_PROFILE_PATCHES:=./patches-mtk
+  PKG_BUILD_DIR=$(KERNEL_BUILD_DIR)/mt76-mtk/$(PKG_NAME)-$(PKG_VERSION)
+endif
+
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
 
 CMAKE_SOURCE_DIR:=$(PKG_BUILD_DIR)/tools
 CMAKE_BINARY_DIR:=$(PKG_BUILD_DIR)/tools
+
+ifeq ($(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS),y)
+  define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(CP) ./src-mtk/. $(PKG_BUILD_DIR)/
+  endef
+endif
+
+define Build/Patch
+	$(Build/Patch/Default)
+	$(call PatchDir,$(PKG_BUILD_DIR),$(MT76_PROFILE_PATCHES),profile/)
+endef
 
 define KernelPackage/mt76-default
   SUBMENU:=Wireless Drivers
@@ -693,7 +713,7 @@ define KernelPackage/mt7992-firmware/install
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_rom_patch.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wa.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wm.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wm_tm.bin \
+		$(if $(filter y,$(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS)),$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wm_tm.bin) \
 		$(1)/lib/firmware/mediatek/mt7996
 endef
 
@@ -706,7 +726,7 @@ define KernelPackage/mt7992-23-firmware/install
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_rom_patch_23.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wa_23.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wm_23.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wm_tm_23.bin \
+		$(if $(filter y,$(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS)),$(PKG_BUILD_DIR)/firmware/mt7996/mt7992_wm_tm_23.bin) \
 		$(1)/lib/firmware/mediatek/mt7996
 endef
 
@@ -725,7 +745,7 @@ define KernelPackage/mt7996-firmware/install
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_rom_patch.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wa.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wm.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wm_tm.bin \
+		$(if $(filter y,$(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS)),$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wm_tm.bin) \
 		$(1)/lib/firmware/mediatek/mt7996
 endef
 
@@ -737,7 +757,7 @@ define KernelPackage/mt7996-233-firmware/install
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_rom_patch_233.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wa_233.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wm_233.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wm_tm_233.bin \
+		$(if $(filter y,$(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS)),$(PKG_BUILD_DIR)/firmware/mt7996/mt7996_wm_tm_233.bin) \
 		$(1)/lib/firmware/mediatek/mt7996
 endef
 
@@ -746,7 +766,7 @@ define KernelPackage/mt7990-firmware/install
 	cp \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7990_rom_patch.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7990_wm.bin \
-		$(PKG_BUILD_DIR)/firmware/mt7996/mt7990_wm_tm.bin \
+		$(if $(filter y,$(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS)),$(PKG_BUILD_DIR)/firmware/mt7996/mt7990_wm_tm.bin) \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7990_eeprom.bin \
 		$(PKG_BUILD_DIR)/firmware/mt7996/mt7990_eeprom_2i5i.bin \
 		$(1)/lib/firmware/mediatek/mt7996

@@ -25,15 +25,24 @@ if uci -q get system.@imm_init[0].opkg_mirror > "/dev/null"; then
 	EOF
 fi
 
-apk_mirror="$(uci -q get system.@imm_init[0].apk_mirror)"
-if [ -z "$apk_mirror" ]; then
-	apk_mirror="https://mirrors.vsean.net/openwrt"
+saved_mirror="$(uci -q get system.@imm_init[0].apk_mirror)"
+apk_mirror="${saved_mirror:-https://mirrors.vsean.net/openwrt}"
+official_mirror="https://downloads.immortalwrt.org"
+[ -r /etc/openwrt_release ] && . /etc/openwrt_release
+if [ "${DISTRIB_TARGET:-}" = "mediatek/filogic_a73" ]; then
+	case "${apk_mirror%/}" in
+		http://mirrors.vsean.net/openwrt|https://mirrors.vsean.net/openwrt|\
+		http://downloads.immortalwrt.org|"$official_mirror") apk_mirror="$official_mirror" ;;
+	esac
+fi
+if [ "$apk_mirror" != "$saved_mirror" ]; then
 	uci -q batch <<-EOF
 		set system.@imm_init[0].apk_mirror="$apk_mirror"
 		commit system
 	EOF
 fi
 
-sed -i.bak "s,https://downloads.immortalwrt.org,$apk_mirror,g" "/etc/apk/repositories.d/distfeeds.list"
+[ "$apk_mirror" = "$official_mirror" ] ||
+	sed -i.bak "s,https://downloads.immortalwrt.org,$apk_mirror,g" "/etc/apk/repositories.d/distfeeds.list"
 
 exit 0

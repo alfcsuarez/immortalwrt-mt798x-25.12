@@ -10,15 +10,24 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mac80211
 
-PKG_VERSION:=6.18.39
-PKG_RELEASE:=2
+PKG_VERSION:=6.18.55
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=COPYING
 
 PKG_SOURCE_URL:=https://github.com/openwrt/backports/releases/download/backports-v$(PKG_VERSION)
-PKG_HASH:=8951c1e270d7c311432377bd50951cd1d5dee2b5fedf33d30db41aa8e428aeb0
+PKG_HASH:=ca3666d1b89a0399747fb9b9fd7b0a4d0a1568548198d800acaf7ca0e8659979
 
 PKG_SOURCE:=backports-$(PKG_VERSION).tar.zst
+ifeq ($(CONFIG_PACKAGE_MAC80211_MTK_EXTENSIONS),y)
+  PKG_VERSION:=4.3.6.12
+  PKG_SOURCE:=softmac-mac80211-ccbbb24e4c5e.tar.gz
+  PKG_SOURCE_URL:=https://github.com/mediatek/softmac_mac80211/archive
+  PKG_SOURCE_URL_FILE:=ccbbb24e4c5e3a0d5100e1fb9dfc46b3e5e78d1a.tar.gz
+  PKG_HASH:=dae5f473599c735e947cb0feb5996567bc917b1b7aa0cba9faadd8ada3374d4a
+  TAR_OPTIONS= -xf - --strip-components=1 -C $(PKG_BUILD_DIR)
+  PATCH_DIR:=./patches-mtk
+endif
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(if $(BUILD_VARIANT),$(PKG_NAME)-$(BUILD_VARIANT)/)backports-$(PKG_VERSION)
 PKG_BUILD_PARALLEL:=1
 
@@ -140,6 +149,14 @@ endef
 
 define KernelPackage/mac80211/config
   if PACKAGE_kmod-mac80211
+
+	config PACKAGE_MAC80211_MTK_EXTENSIONS
+		bool "Use the MediaTek SoftMAC extensions"
+		depends on TARGET_mediatek && PACKAGE_kmod-mt7996e
+		default n
+		help
+		  Build the matching MediaTek mac80211 and mt76 extensions for
+		  vendor testmode, MLO and offload controls on MT799x devices.
 
 	config PACKAGE_MAC80211_DEBUGFS
 		bool "Export mac80211 internals in DebugFS"

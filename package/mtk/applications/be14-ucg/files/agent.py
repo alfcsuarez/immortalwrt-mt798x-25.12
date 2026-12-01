@@ -17,11 +17,31 @@ from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidTag
 from inform import FACTORY_KEY, HEADER, LIMIT, packet, unpack
-from wlan import flat, plan, sys_vaps
+from radio_stats import RadioSurveys
+from system_stats import SystemStats
+from telemetry import wireless_report
+from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
+from wired_host import host_mac, status as wired_host_status
+from wlan import automatic_choices, flat, plan, provision_network, report_wlans, sys_vaps, valid_wlan_id
 
 STATE = Path("/etc/be14-ucg/state.json")
 LOCK = "/var/run/be14-ucg.lock"
 BRIDGE = "/usr/lib/be14-ucg/wireless.lua"
+MODEL = "E7"
+DEFAULT_VERSION = "8.8.14.20179"
+LAST_INFORM = Path("/var/run/be14-ucg.last-inform")
+LAST_FAILURE = Path("/var/run/be14-ucg.last-failure")
+
+SYSTEM_STATS = SystemStats()
+RADIO_SURVEYS = RadioSurveys()
+
+
+def firmware_version(value):
+    if value in (None, ""):
+        return DEFAULT_VERSION
+    if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2,3}", value):
+        raise ValueError("invalid reported firmware version")
+    return value
 
 
 def endpoint(url):
@@ -38,14 +58,35 @@ def run(argv, **kwargs):
 
 
 def local(op, **data):
+    if op in ("overview", "snapshot", "replace"):
+        try:
+            state = json.loads(STATE.read_text())
+            if isinstance(state, dict) and state.get("applied_binding"):
+                data.update(applied_binding=state["applied_binding"], applied_url=state["url"])
+        except (FileNotFoundError, ValueError, KeyError):
+            pass
     with tempfile.TemporaryDirectory(prefix="be14-uci-") as private:
-        return json.loads(run([BRIDGE, private], input=json.dumps(dict(op=op, **data)).encode()))
+        snap = json.loads(run([BRIDGE, private], input=json.dumps(dict(op=op, **data)).encode()))
+    if snap.get("upstream_bridge") and snap.get("wired_host_enabled") and snap.get("provision_mac"):
+        lease = wired_host_status()
+        if (lease.get("state") == "leased" and lease.get("parent") == snap["provision_device"]
+                and lease.get("mac") == host_mac(snap["provision_mac"]) and lease.get("ip")):
+            snap["leased_gateway"] = lease.get("gateway")
+    return snap
+
+
+class AgentBusy(Exception):
+    """Another process holds the provisioning lock."""
 
 
 @contextlib.contextmanager
-def locked():
+def locked(blocking=True):
     with open(LOCK, "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        try:
+            fcntl.flock(handle, flags)
+        except BlockingIOError as exc:
+            raise AgentBusy from exc
         yield
 
 
@@ -73,15 +114,74 @@ def state_for(url):
     if not STATE.exists():
         return dict(url=url, key=FACTORY_KEY, gcm=False, cfgversion="0")
     state = json.loads(STATE.read_text())
-    if state["url"] != url or not re.fullmatch(r"[0-9a-f]{32}", state["key"]):
+    if (not isinstance(state, dict) or state.get("url") != url or not isinstance(state.get("key"), str)
+            or not re.fullmatch(r"[0-9a-f]{32}", state["key"])):
         raise ValueError("saved adoption belongs to another controller or is invalid")
     return state
+
+
+def contact_record(path, url):
+    try:
+        target, mac, value, stamp = json.loads(path.read_text())
+        if target == url and unicast(mac) and type(stamp) is int and 0 < stamp <= time.time():
+            return mac, value, stamp
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def record_contact(path, url, mac, value):
+    with contextlib.suppress(OSError):
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as marker:
+            json.dump([url, mac, value, int(time.time())], marker)
+        os.replace(marker.name, path)
+
+
+def inform_receipt(url):
+    record = contact_record(LAST_INFORM, url)
+    if record:
+        mac, version, stamp = record
+        try:
+            return dict(mac=mac, last_version=firmware_version(version), last_inform=stamp)
+        except ValueError:
+            pass
+    return {}
+
+
+def inform_mac(snapshot, state, receipt):
+    current = (snapshot.get("mac") or "").lower()
+    identity = None
+    if state.get("key") not in (None, FACTORY_KEY):
+        identity = state.get("adopted_mac") or receipt.get("mac")
+    if identity and identity != current:
+        if unicast(identity) and any(read(path).lower() == identity for path in NET.glob("*/address")):
+            return identity
+        if state.get("adopted_mac"):
+            raise ValueError("adopted E7 MAC is no longer assigned locally")
+    if not unicast(current):
+        raise ValueError("invalid management MAC")
+    return current
 
 
 def new_key(key):
     if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", key) or key.lower() == FACTORY_KEY:
         raise ValueError("invalid adoption key")
     return key.lower()
+
+
+def set_pairing(state, key, mac):
+    if state["key"] != key:
+        # A new pairing at the same URL and MAC still needs its own successful reply.
+        LAST_INFORM.unlink(missing_ok=True)
+        LAST_FAILURE.unlink(missing_ok=True)
+    state["key"] = key
+    if unicast(mac):
+        state["adopted_mac"] = mac
+    else:
+        state.pop("adopted_mac", None)
+
+
+class InformRejected(OSError):
+    pass
 
 
 def post(url, data):
@@ -94,35 +194,46 @@ def post(url, data):
         if response.status == 404:
             return None
         if response.status != 200:
-            raise OSError("inform rejected")
+            raise InformRejected(response.status)
         return response.read(LIMIT + HEADER.size + 1)
     finally:
         client.close()
 
 
+def binding_signature(snapshot):
+    if not snapshot.get("bindings"):
+        return []
+    selected = sorted([band, b["device"], b["section"]] for band, b in snapshot["bindings"].items())
+    network = provision_network(snapshot) if snapshot.get("automatic") else snapshot.get("management_network")
+    return [snapshot["wlan_id"], bool(snapshot.get("automatic")), network, selected]
+
+
 def report(snapshot, state):
-    mac = snapshot["mac"].lower()
-    if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
-        raise ValueError("invalid management MAC")
+    mac = inform_mac(snapshot, state, {})
     ipaddress.IPv4Address(snapshot["ip"])
     adopted = state["key"] != FACTORY_KEY
-    msg = dict(type="uap", model="U7PRO", model_display="BPI-R4 BE14", version="8.6.11.18870",
+    # The E7 inform shortname and board ID resolve to UAPA697 in the UniFi catalog.
+    msg = dict(type="uap", model=MODEL, sysid=0xA697, model_display="BPI-R4 BE14", version=firmware_version(snapshot.get("firmware_version")),
                hostname=socket.gethostname(), serial=mac.replace(":", "").upper(), mac=mac,
                ip=snapshot["ip"], inform_url=state["url"], x_authkey=state["key"],
                default=not adopted, _default_key=not adopted, state=4 if adopted else 1,
-               fw_caps=3, sshd_port=snapshot["sshd_port"], cfgversion=state["cfgversion"],
+               fw_caps=3, support_wifi6e="6e" in snapshot["radios"],
+               sshd_port=snapshot["sshd_port"], cfgversion=state["cfgversion"],
                uptime=int(float(Path("/proc/uptime").read_text().split()[0])), time=int(time.time()))
     if adopted:
-        msg["radio_table"] = [snapshot["radios"][c] for c in ("ng", "na", "6e")]
-        msg["radio_table_stats"] = [
-            {k: v for k, v in radio.items() if k in ("name", "channel", "tx_power", "up", "num_sta")}
-            for radio in msg["radio_table"]]
-        msg["vap_table"] = []
-        for vap in snapshot["aps"]:
-            bound = snapshot["bindings"].get(vap["radio"], {})
-            if bound.get("section") == vap["section"] and snapshot["wlan_id"]:
-                msg["vap_table"].append({**{k: v for k, v in vap.items() if k != "section"},
-                                         "id": snapshot["wlan_id"], "usage": "user"})
+        msg.update(SYSTEM_STATS.report(msg["uptime"]))
+        msg.update(management_addresses(snapshot))
+        msg.update(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS))
+        msg.update(uplink_report(snapshot))
+        # An adopted U7 record may have acknowledged a WLAN configuration
+        # that omitted 6 GHz. Request a fresh one with the E7 capabilities.
+        requested = snapshot.get("wlan_id") and binding_signature(snapshot) != state.get("applied_binding")
+        if snapshot.get("automatic") and any(b.get("be14_ucg_managed") != "1" for band, b in snapshot["bindings"].items()
+                                             if band not in state.get("inactive_bands", [])):
+            requested = True
+        if (requested or "automatic_wlans" not in state or state.get("wlan_model") != MODEL) and (
+                state["gcm"] or state["url"].startswith("https://")):
+            msg["cfgversion"] = "0"
     return msg
 
 
@@ -141,12 +252,29 @@ def active(bindings, expected):
         return False
     for band, target in expected.items():
         live = bindings[band]
+        if live.get("section") != target["section"] or live.get("device") != target["device"]:
+            return False
+        if target.get("inactive"):
+            if live.get("observed") or not (live.get("missing") or live.get("disabled") == "1"):
+                return False
+            continue
         settings = target["settings"]
-        if (live.get("section") != target["section"] or live.get("device") != target["device"] or
-                live.get("observed") != settings["ssid"] or
-                any(live.get(k) != v or live.get("applied", {}).get(k) != v for k, v in settings.items())):
+        if (live.get("observed") != settings["ssid"] or
+                (settings.get("be14_ucg_managed") == "1" and not live.get("bridge_attached")) or
+                any(live.get(k) != v or (k not in ("be14_ucg_managed", "network") and live.get("applied", {}).get(k) != v)
+                    for k, v in settings.items())):
             return False
     return True
+
+
+def confirm_revision(state, version, snapshot, expected):
+    confirmed = dict(cfgversion=version, applied_binding=binding_signature(snapshot),
+                     inactive_bands=sorted(b for b, target in expected.items() if target.get("inactive")),
+                     restricted_bands=sorted(b for b, target in expected.items() if target.get("restricted")))
+    if "pending" in state or any(state.get(key) != value for key, value in confirmed.items()):
+        state.update(confirmed)
+        state.pop("pending", None)
+        save(state)
 
 
 def finish_pending(state, read=None, reload=None, wait=time.sleep):
@@ -154,22 +282,49 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
     reload = reload or reload_wifi
     pending = state["pending"]
     changes = pending["changes"]
+
+    def still_bound(snap):
+        expected, current = pending["expected"], snap["bindings"]
+        if (snap["wlan_id"] == pending["wlan_id"] and bool(snap.get("automatic")) == bool(pending.get("automatic"))
+                and (not pending.get("automatic") or provision_network(snap) == pending.get("network"))
+                and set(current) == set(expected) and
+                all(current[band].get(field) == target[field] for band, target in expected.items()
+                    for field in ("section", "device"))):
+            return True
+        # The owner changed the binding. Its old transaction can neither apply nor roll back.
+        del state["pending"]
+        save(state)
+        return False
+
     def matches(binding, change, which):
         return (binding.get("section") == change["section"] and binding.get("device") == change["device"]
+                and (not change.get("create") or bool(binding.get("missing")) == (which == "before"))
                 and all(binding.get(k) == change[which].get(k) for k in change["before"].keys() | change["after"].keys()))
-    snap = read("snapshot")
+    def replace(updates, rollback=False):
+        read("replace", stations=False, wlan_id=pending["wlan_id"], changes=updates, automatic=bool(pending.get("automatic")),
+             network=pending.get("network"), rollback=rollback)
+    snap = read("snapshot", stations=False)
+    if not still_bound(snap):
+        return
     bindings = snap["bindings"]
-    if set(bindings) != set(pending["expected"]) or snap["wlan_id"] != pending["wlan_id"]:
-        raise ValueError("WLAN binding changed while provisioning")
+
     def rollback():
-        if changes:
-            current = read("snapshot")["bindings"]
-            if all(matches(current.get(c, {}), ch, "after") for c, ch in changes.items()):
-                reverse = {c: dict(ch, before=ch["after"], after=ch["before"]) for c, ch in changes.items()}
-                read("replace", changes=reverse)
-            elif not all(matches(current.get(c, {}), ch, "before") for c, ch in changes.items()):
+        # A failed update on another band must not re-enable a withdrawn or restricted SSID.
+        reversible = {c: ch for c, ch in changes.items() if not pending["expected"][c].get("inactive")}
+        if reversible:
+            fresh = read("snapshot", stations=False)
+            if not still_bound(fresh):
+                return
+            current = fresh["bindings"]
+            if all(matches(current.get(c, {}), ch, "after") for c, ch in reversible.items()):
+                reverse = {c: dict(section=ch["section"], device=ch["device"], before=ch["after"],
+                                   after=ch["before"], remove=bool(ch.get("create"))) for c, ch in reversible.items()}
+                replace(reverse, rollback=True)
+            elif not all(matches(current.get(c, {}), ch, "before") for c, ch in reversible.items()):
                 raise ValueError("local edit prevents automatic rollback")
             reload()
+        if len(reversible) != len(changes):
+            state.pop("applied_binding", None)
         del state["pending"]
         save(state)
 
@@ -179,18 +334,20 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
 
     # Resume safely on either side of UCI's atomic file replacement.
     if changes and all(matches(bindings[c], ch, "before") for c, ch in changes.items()):
-        read("replace", changes=changes)
+        if pending.get("automatic") and (snap.get("missing_selection") or not controller_bridge(snap)):
+            raise ValueError("controller uplink unavailable")
+        replace(changes)
     elif not all(matches(bindings[c], ch, "after") for c, ch in changes.items()):
         raise ValueError("concurrent local WLAN edit, pending revision withheld")
     try:
         if changes:
             reload()
         for attempt in range(21):
-            fresh = read("snapshot")
-            if fresh["wlan_id"] == pending["wlan_id"] and active(fresh["bindings"], pending["expected"]):
-                state["cfgversion"] = pending["version"]
-                del state["pending"]
-                save(state)
+            fresh = read("snapshot", stations=False)
+            if not still_bound(fresh):
+                return
+            if active(fresh["bindings"], pending["expected"]):
+                confirm_revision(state, pending["version"], fresh, pending["expected"])
                 return
             if attempt < 20:
                 wait(1)
@@ -214,7 +371,8 @@ def handle(msg, state, snap, authenticated=False):
     if setting and (state["key"] == FACTORY_KEY or (adopt and authenticated)):
         if adopt and msg.get("uri") and msg["uri"] != state["url"]:
             raise ValueError("adoption URL differs from the configured controller")
-        state.update(key=new_key(setting), gcm=state["gcm"] or mgmt.get("use_aes_gcm") in ("true", "1"))
+        set_pairing(state, new_key(setting), snap["mac"].lower())
+        state["gcm"] = state["gcm"] or mgmt.get("use_aes_gcm") in ("true", "1")
         if not snap["wlan_id"] and not snap["bindings"] and mgmt.get("cfgversion"):
             state["cfgversion"] = state["mgmt_version"] = revision(mgmt["cfgversion"])
         save(state)
@@ -227,32 +385,45 @@ def handle(msg, state, snap, authenticated=False):
         save(state)
     version = revision(msg.get("cfgversion") or mgmt.get("cfgversion") or state["cfgversion"])
     wlan_id = snap["wlan_id"]
-    if "system_cfg" not in msg and "vap_table" not in msg:
+    full_wlan = ("vap_table" in msg if "system_cfg" not in msg else
+                 re.search(r"(?m)^(?:wireless|radio)\.[0-9]+\.", msg["system_cfg"]) is not None)
+    if not full_wlan:
         if "cfgversion" in mgmt and version != state.get("mgmt_version"):
             state["mgmt_version"] = version
             if not wlan_id:
                 state["cfgversion"] = version
             save(state)
         return 5
+    if authenticated:
+        learned = report_wlans(msg)
+        offers = automatic_choices(msg, learned)
+        if (state.get("report_wlans") != learned or state.get("automatic_wlans") != offers or
+                state.get("wlan_model") != MODEL):
+            state.update(report_wlans=learned, automatic_wlans=offers, wlan_model=MODEL)
+            save(state)
     if bool(wlan_id) != bool(snap["bindings"]):
         raise ValueError("configure the WLAN ID and its local sections together")
     if wlan_id:
         if not authenticated:
             raise ValueError("WLAN provisioning requires GCM or verified HTTPS")
-        if not re.fullmatch(r"[0-9a-fA-F]{24}", wlan_id):
-            raise ValueError("invalid WLAN ObjectId")
-        rows = sys_vaps(msg["system_cfg"], wlan_id) if "system_cfg" in msg else msg["vap_table"]
-        changes, expected = plan(rows, snap, wlan_id)
+        if not valid_wlan_id(wlan_id):
+            raise ValueError("invalid WLAN ID")
+        if snap.get("automatic") and (snap.get("missing_selection") or not controller_bridge(snap)):
+            raise ValueError("selected secondary AP or controller bridge unavailable")
+        automatic = bool(snap.get("automatic"))
+        rows = sys_vaps(msg["system_cfg"], wlan_id, automatic) if "system_cfg" in msg else msg["vap_table"]
+        changes, expected = plan(rows, snap, wlan_id, allow_withdraw=automatic)
     else:
         changes, expected = {}, {}
     if not changes:
         if expected and not active(snap["bindings"], expected):
+            if any(t.get("inactive") and snap["bindings"][b].get("observed") for b, t in expected.items()):
+                reload_wifi()
             raise ValueError("WLAN live settings differ, revision withheld")
-        if state["cfgversion"] != version:
-            state["cfgversion"] = version
-            save(state)
+        confirm_revision(state, version, snap, expected)
         return 5
-    state["pending"] = dict(changes=changes, expected=expected, version=version, wlan_id=wlan_id)
+    state["pending"] = dict(changes=changes, expected=expected, version=version, wlan_id=wlan_id,
+                            automatic=bool(snap.get("automatic")), network=provision_network(snap))
     save(state)
     finish_pending(state)
     return 1
@@ -262,25 +433,78 @@ def tick():
     snap = local("snapshot")
     state = state_for(snap["url"])
     if "pending" in state:
-        try:
-            finish_pending(state)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            print("Pending WLAN revision could not be confirmed", file=sys.stderr, flush=True)
+        with locked():
+            state = state_for(snap["url"])
+            if "pending" in state:
+                try:
+                    finish_pending(state)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    print("Pending WLAN revision could not be confirmed", file=sys.stderr, flush=True)
         snap = local("snapshot")
+        state = state_for(snap["url"])
+    if state["key"] != FACTORY_KEY and not state.get("adopted_mac"):
+        # Upgrade using the last acknowledged sender even if the UCG is currently down.
+        receipt = inform_receipt(state["url"])
+        if receipt and inform_mac(snap, state, receipt) == receipt["mac"]:
+            with locked():
+                if state_for(snap["url"]) != state:
+                    return 1
+                state["adopted_mac"] = receipt["mac"]
+                save(state)
     payload = report(snap, state)
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
-    reply = post(state["url"], packet(payload, mac, state["key"], state["gcm"]))
+    body = packet(payload, mac, state["key"], state["gcm"])
+
+    def failed(reason):
+        if state["key"] != FACTORY_KEY:
+            record_contact(LAST_FAILURE, state["url"], payload["mac"], reason)
+
+    try:
+        reply = post(state["url"], body)
+    except InformRejected as exc:
+        failed(exc.args[0])
+        raise
+    except (OSError, http.client.HTTPException):
+        failed("transport")
+        raise
     if reply is None:
+        failed(404)
         return 5 if state["key"] == FACTORY_KEY else 15
-    msg = unpack(reply, mac, state["key"], state["gcm"])
-    # An authenticated GCM reply can itself negotiate the switch from CBC.
-    if int.from_bytes(reply[14:16], "big") & 8 and state["key"] != FACTORY_KEY and not state["gcm"]:
-        state["gcm"] = True
-        save(state)
-    if "pending" in state:
-        return 10
-    protected = bool(int.from_bytes(reply[14:16], "big") & 8) or endpoint(state["url"]).scheme == "https"
-    return handle(msg, state, snap, protected)
+    try:
+        msg = unpack(reply, mac, state["key"], state["gcm"])
+    except (ValueError, InvalidTag, zlib.error):
+        failed("reply")
+        raise
+    with locked():
+        # The controller can take several seconds to reply. Only apply it to
+        # the adoption and AP selection that produced this inform.
+        if state_for(snap["url"]) != state:
+            return 1
+        if msg.get("_type") != "noop":
+            fresh = local("snapshot", stations=False)
+            fields = ("url", "mac", "management_network", "provision_network", "provision_device",
+                      "firmware_version", "wlan_id", "automatic", "missing_selection")
+            if (any(snap.get(k) != fresh.get(k) for k in fields)
+                    or binding_signature(snap) != binding_signature(fresh)):
+                return 1
+            snap = fresh
+        snap["mac"] = payload["mac"]
+        if state["key"] != FACTORY_KEY:
+            if not state.get("adopted_mac"):
+                state["adopted_mac"] = payload["mac"]
+                save(state)
+            # tmpfs only. A saved adoption can outlive a reachable controller.
+            record_contact(LAST_INFORM, state["url"], payload["mac"], payload["version"])
+            with contextlib.suppress(OSError):
+                LAST_FAILURE.unlink(missing_ok=True)
+        # An authenticated GCM reply can itself negotiate the switch from CBC.
+        if int.from_bytes(reply[14:16], "big") & 8 and state["key"] != FACTORY_KEY and not state["gcm"]:
+            state["gcm"] = True
+            save(state)
+        if "pending" in state:
+            return 10
+        protected = bool(int.from_bytes(reply[14:16], "big") & 8) or endpoint(state["url"]).scheme == "https"
+        return handle(msg, state, snap, protected)
 
 
 def main():
@@ -289,19 +513,22 @@ def main():
         if len(sys.argv) != 4 or sys.argv[1] != "set-adopt":
             return 1
         with locked():
-            state = state_for(local("settings")["url"])
+            config = local("settings")
+            state = state_for(config["url"])
             if sys.argv[2] != state["url"]:
                 return 1
             key = new_key(sys.argv[3])
             if state["key"] not in (FACTORY_KEY, key):
                 return 1
-            state["key"] = key
-            save(state)
+            if state["key"] == FACTORY_KEY:
+                # SSH adoption can arrive while netifd is bringing the management bridge up.
+                # The first successful per-device inform then supplies the MAC.
+                set_pairing(state, key, (config.get("mac") or "").lower())
+                save(state)
         return 0
     while True:
         try:
-            with locked():
-                interval = tick()
+            interval = tick()
         except (OSError, ValueError, KeyError, TypeError, RecursionError, InvalidTag, zlib.error,
                 http.client.HTTPException, subprocess.SubprocessError) as exc:
             # Controller replies and local UCI documents may contain credentials.

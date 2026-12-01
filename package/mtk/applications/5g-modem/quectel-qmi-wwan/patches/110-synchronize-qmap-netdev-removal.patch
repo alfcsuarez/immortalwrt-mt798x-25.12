@@ -1,0 +1,29 @@
+--- a/qmi_wwan_q.c
++++ b/qmi_wwan_q.c
+@@ -685,13 +685,15 @@
+ 	if (!pQmapDev || !pQmapDev->use_rmnet_usb)
+ 		return;
+ 
++	rcu_read_lock();
+ 	for (i = 0; i < pQmapDev->qmap_mode; i++) {
+-		struct net_device *qmap_net = pQmapDev->mpQmapNetDev[i];
++		struct net_device *qmap_net = READ_ONCE(pQmapDev->mpQmapNetDev[i]);
+ 
+ 		if (qmap_net && netif_carrier_ok(qmap_net) && netif_queue_stopped(qmap_net)) {
+ 			netif_wake_queue(qmap_net);
+ 		}
+ 	}
++	rcu_read_unlock();
+ }
+ 
+ static struct sk_buff * add_qhdr(struct sk_buff *skb, u8 mux_id, int *hdr_data, int ip_offset) {
+@@ -1427,7 +1429,8 @@
+ 		unsigned long flags;
+ 
+ 		pr_info("qmap_unregister_device(%s)\n", qmap_net->name);
+-		pDev->mpQmapNetDev[offset_id] = NULL;
++		WRITE_ONCE(pDev->mpQmapNetDev[offset_id], NULL);
++		synchronize_net();
+ 		netif_carrier_off( qmap_net );
+ 		netif_stop_queue( qmap_net );
+ 

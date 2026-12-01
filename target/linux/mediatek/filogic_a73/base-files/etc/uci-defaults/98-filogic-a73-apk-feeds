@@ -1,0 +1,23 @@
+#!/bin/sh
+
+# Migrate literal public indexes retained from older images. Private repositories
+# may publish their own A73 packages at the same path on a different host.
+entry='^[[:space:]]*(ndx[[:space:]]+)?(@[^[:space:]]+[[:space:]]+)?'
+mirror='https?://mirrors\.vsean\.net/openwrt'
+public="(https?://downloads\.immortalwrt\.org|$mirror)"
+legacy="(http://downloads\.immortalwrt\.org|$mirror)"
+release='/+releases/25\.12-SNAPSHOT/+'
+end='/packages\.adb[[:space:]]*$'
+unpublished="${entry}${public}${release}(targets/mediatek/filogic_a73/(packages|kmods/[^/[:space:]]+)|packages/aarch64_cortex-a53/video)${end}"
+shared="${entry}${legacy}${release}packages/aarch64_cortex-a53/(base|luci|packages|routing|telephony)${end}"
+
+for file in /etc/apk/repositories /etc/apk/repositories.d/*.list; do
+	[ -f "$file" ] || continue
+	if grep -Eq "$unpublished|$shared" "$file"; then
+		file="$(readlink -f "$file")" || exit 1
+		sed -i -E -e "\%$unpublished%d" \
+			-e "\%$shared%s%${legacy}${release}%https://downloads.immortalwrt.org/releases/25.12-SNAPSHOT/%" "$file" || exit 1
+	fi
+done
+
+exit 0

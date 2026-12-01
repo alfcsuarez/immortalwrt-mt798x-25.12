@@ -1,0 +1,11 @@
+--- a/Makefile
++++ b/Makefile
+@@ -5,7 +5,7 @@
+ CONFIG_FUZZ_SUPPORT?=n
+ 
+ ccflags-y += -I$(src)/inc
+-GLOBAL_INCLUDES_NL80211 = include/uapi/linux/mtk_nl80211_inc
++GLOBAL_INCLUDES_NL80211 = $(srctree)/include/uapi/linux/mtk_nl80211_inc
+ ccflags-y += -I$(GLOBAL_INCLUDES_NL80211) -Werror
+ 
+ ifeq ($(CONFIG_FUZZ_SUPPORT),y)

@@ -45,17 +45,35 @@ define FeedSourcesAppendOPKG
 ) >> $(1)
 endef
 
+# The downstream A73 target shares architecture feeds with Filogic. Its
+# target packages and kernel modules are not published in the public snapshot.
+apk_target_feeds := y
+apk_arch_feeds := $(CONFIG_PER_FEED_REPO)
+apk_feed_names := $(FEEDS_AVAILABLE)
+apk_arch_repo := %U
+ifeq ($(BOARD)/$(SUBTARGET),mediatek/filogic_a73)
+  a73_public_repos := $(foreach scheme,http https, \
+	$(scheme)://downloads.immortalwrt.org/releases/25.12-SNAPSHOT \
+	$(scheme)://mirrors.vsean.net/openwrt/releases/25.12-SNAPSHOT)
+  ifneq ($(filter $(a73_public_repos),$(patsubst %/,%,$(VERSION_REPO))),)
+    apk_target_feeds :=
+    apk_arch_feeds := y
+    apk_feed_names := $(filter luci packages routing telephony,$(FEEDS_AVAILABLE))
+    apk_arch_repo := https://downloads.immortalwrt.org/releases/25.12-SNAPSHOT
+  endif
+endif
+
 # 1: destination file
 define FeedSourcesAppendAPK
 ( \
-  echo '%U/targets/%S/packages/packages.adb'; \
-  $(strip $(if $(CONFIG_PER_FEED_REPO), \
-	echo '%U/packages/%A/base/packages.adb'; \
-	$(if $(CONFIG_BUILDBOT), \
+  $(if $(apk_target_feeds),echo '%U/targets/%S/packages/packages.adb',:); \
+  $(strip $(if $(apk_arch_feeds), \
+	echo '$(apk_arch_repo)/packages/%A/base/packages.adb'; \
+	$(if $(and $(apk_target_feeds),$(CONFIG_BUILDBOT)), \
 		echo '%U/targets/%S/kmods/$(LINUX_VERSION)-$(LINUX_RELEASE)-$(LINUX_VERMAGIC)/packages.adb';) \
-	$(foreach feed,$(FEEDS_AVAILABLE), \
+	$(foreach feed,$(apk_feed_names), \
 		$(if $(CONFIG_FEED_$(feed)), \
-			echo '$(if $(filter m,$(CONFIG_FEED_$(feed))),# )%U/packages/%A/$(feed)/packages.adb';)))) \
+			echo '$(if $(filter m,$(CONFIG_FEED_$(feed))),# )$(apk_arch_repo)/packages/%A/$(feed)/packages.adb';)))) \
 ) >> $(1)
 endef
 

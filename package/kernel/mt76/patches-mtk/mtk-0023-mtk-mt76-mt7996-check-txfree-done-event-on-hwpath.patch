@@ -1,0 +1,27 @@
+From b611161a6bcca27618c332e8f0ecffbcd30fea30 Mon Sep 17 00:00:00 2001
+From: Rex Lu <rex.lu@mediatek.com>
+Date: Tue, 11 Nov 2025 12:20:29 +0800
+Subject: [PATCH 23/89] mtk: mt76: mt7996: check txfree done event on hwpath
+
+align logan to check txfree done event dw1 bit15 when wed enabled.
+to avoid driver read txfree done event before wed finish read.
+
+
+No need to check this flag for connac2 (WED V2), otherwise SER will
+occur.
+
+Signed-off-by: Shayne Chen <shayne.chen@mediatek.com>
+
+diff --git a/dma.c b/dma.c
+index bfe15ad..e4fc428 100644
+--- a/dma.c
++++ b/dma.c
+@@ -617,7 +617,7 @@ mt76_dma_dequeue(struct mt76_dev *dev, struct mt76_queue *q, bool flush,
+ 		/* on WED v3 the M_DONE bit signals that WED is done reading
+ 		 * the txfree descriptor; WED v2 does not set it
+ 		 */
+-		else if (dev->mmio.wed.version > 2 &&
++		else if (dev->mmio.wed.version > MTK_WED_HW_V2 &&
+ 			 mt76_queue_is_wed_tx_free(q) &&
+ 			 !(q->desc[idx].ctrl & cpu_to_le32(MT_DMA_CTL_M_DONE)))
+ 			return NULL;

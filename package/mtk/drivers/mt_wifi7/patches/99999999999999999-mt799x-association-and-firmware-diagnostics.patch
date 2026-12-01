@@ -1,0 +1,57 @@
+MT799x: accept long Supported Channels lists and improve station diagnostics
+
+Upstream: https://github.com/benboguan/immortalwrt-mt799x/commit/4157fb38a5bb
+Upstream: https://github.com/benboguan/immortalwrt-mt799x/commit/36f5172951e6
+Supported Channels change by SuperKali <hello@superkali.me>.
+
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -1521,7 +1521,7 @@
+ #endif /* DOT11_VHT_AC */
+ 
+ 		case IE_SUPP_CHANNELS:
+-			if (eid_ptr->Len > MAX_LEN_OF_SUPPORTED_CHL || (eid_ptr->Len % 2)) {
++			if (eid_ptr->Len % 2) {
+ 				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_INFO,
+ 					"wrong IE_SUPP_CHANNELS, eid->Len = %d\n",
+ 					 eid_ptr->Len);
+--- a/mt_wifi/hw_ctrl/hdev_ctrl.c
++++ b/mt_wifi/hw_ctrl/hdev_ctrl.c
+@@ -639,11 +639,16 @@ UCHAR HcGetBandByWdev(struct wifi_dev *wdev)
+ 
+ 	if (ctrl && ctrl->hdev_ops && ctrl->hdev_ops->get_link)
+ 		return ctrl->hdev_ops->get_link(wdev);
+-	else {
+-		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_ERROR,
+-			"no hook api, please check.\n");
+-		return 0;
+-	}
++
++	/* Asked before the wdev is bound to an adapter (wdev->sys_handle == NULL),
++	 * or on an inf type that does not hook .get_link. Old code printed one
++	 * ERROR per call; MT799x hits this ~100 times per boot during VAP init.
++	 * Keep the historical "band 0" answer, demote the trace to DEBUG.
++	 */
++	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_DEBUG,
++		"no hook api (ctrl %s, wdev_idx %d), fallback band 0\n",
++		ctrl ? "valid" : "null", wdev ? (int)wdev->wdev_idx : -1);
++	return 0;
+ }
+ 
+ /*
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -130,8 +130,11 @@ VOID UniCmdStaRecRsp(struct cmd_msg *msg, char *payload, UINT16 payload_len)
+ 
+ 	if (UniCmdResult->u4Status != 0 || (UniCmdResult->u2CID != msg->attr.type)) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_WARN,
+-			"BUG::UniCmdResult.u4Status = 0x%x cid: = 0x%x\n",
+-			UniCmdResult->u4Status, UniCmdResult->u2CID);
++			"BUG::UniCmdResult.u4Status = 0x%x cid: = 0x%x (bss %d, wcid %d, feature 0x%llx)\n",
++			UniCmdResult->u4Status, UniCmdResult->u2CID,
++			StaRecCfg ? (int)StaRecCfg->ucBssIndex : -1,
++			StaRecCfg ? (int)StaRecCfg->u2WlanIdx : -1,
++			StaRecCfg ? (unsigned long long)StaRecCfg->u8EnableFeature : 0ULL);
+ 	} else {
+ 		if (StaRecCfg) {
+ 			RTMP_ADAPTER *pAd = (RTMP_ADAPTER *)msg->priv;

@@ -151,19 +151,19 @@ end
 
 local function save_state(state)
 	if not fs.stat(STATE_DIR) then
-		if not fs.mkdir(STATE_DIR, "0700") then return false end -- 0700
+		if not fs.mkdir(STATE_DIR, "700") then return false end
 	end
-	if fs.chmod and not fs.chmod(STATE_DIR, "0700") then return false end -- 0700
+	if fs.chmod and not fs.chmod(STATE_DIR, "700") then return false end
 	local tmp = STATE_FILE .. ".tmp." .. tostring(nixio.getpid())
 	local flags = nixio.open_flags("wronly", "creat", "excl", "sync")
-	local file = nixio.open(tmp, flags, "0600") -- 0600
+	local file = nixio.open(tmp, flags, "600")
 	if not file then return false end
 	local data = cjson.encode(state) .. "\n"
 	local written = file:write(data)
 	local synced = written == #data and file:sync()
 	file:close()
 	if not synced then os.remove(tmp); return false end
-	if fs.chmod and not fs.chmod(tmp, "0600") then os.remove(tmp); return false end -- 0600
+	if fs.chmod and not fs.chmod(tmp, "600") then os.remove(tmp); return false end
 	if not os.rename(tmp, STATE_FILE) then os.remove(tmp); return false end
 	local dir = nixio.open(STATE_DIR, "r")
 	if not dir then return false end
@@ -174,7 +174,7 @@ local function save_state(state)
 end
 
 local function acquire_lock()
-	local fd = nixio.open(LOCK_FILE, nixio.open_flags("rdwr", "creat"), "0600") -- 0600
+	local fd = nixio.open(LOCK_FILE, nixio.open_flags("rdwr", "creat"), "600")
 	if not fd then return false end
 	if not fd:lock("tlock") then fd:close(); return false end
 	lock_fd = fd

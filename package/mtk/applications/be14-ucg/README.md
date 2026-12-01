@@ -1,6 +1,6 @@
 # BPI-R4 BE14 接入 UniFi Network
 
-`be14-ucg` 在 R4 上向指定控制器的 `/inform` 发起连接。协议使用三频 U7 Pro 的型号与版本字段，设备名和管理 MAC 来自 R4。UCG 可能将它显示为 U7 Pro。软件包随 WEXT 固件安装，首次启用需要指定控制器地址。
+`be14-ucg` 在 R4 上向指定控制器的 `/inform` 发起连接。UCG 通过 E7 的型号代码 `UAPA697` 和系统 ID `a697` 识别这台三频 AP。设备名和管理 MAC 来自 R4。设备页的版本字段用于协议兼容，R4 的固件由 ImmortalWrt 更新。软件包随 WEXT 固件安装，首次启用需要指定控制器地址。
 
 ## 启用采用
 
@@ -15,9 +15,39 @@ config agent 'main'
 
 执行 `/etc/init.d/be14-ucg enable` 和 `/etc/init.d/be14-ucg restart`。在 UniFi Network 的设备列表中选择这台 R4 的 MAC 并采用。控制器如果要求通过 SSH 采用，请使用高级采用和 R4 已有的 SSH 管理凭据。自定义 SSH 端口可填入 `option sshd_port`。首次采用应在受信任的管理网络进行。更改控制器 IP 前需在维护窗口重新配对。采用密钥保存在 R4 的 `/etc/be14-ucg/state.json`，服务重启和保留配置升级都会沿用它。
 
-## 绑定测试 WLAN
+已按 U7 Pro 采用的 R4 可以在原设备记录上升级代理。UniFi Network 10.6.109 实测会更新射频和客户端数据，但保留首次采用时的型号。需要重建为 E7 时，可在维护窗口停止代理，在 UCG 移除旧设备，然后在 R4 本地备份并移开配对文件。再次启动代理后，按原来的管理 MAC 重新采用。UCG 会创建新的设备记录。
 
-在 UCG 创建一个普通、无 VLAN 标签的个人 WLAN，记录其 24 位十六进制 WLAN ID。在 R4 上选择已运行的独立测试 AP。其 UCI 节名须以 `be14_ucg_` 开头，`mode` 为 `ap`，`mldgroup` 显式为 `0`，并接到预定的测试网络。可用 `l1util list` 查看真实无线设备的 UCI 名称。例如 `be14_ucg_five` 可以绑定在已改名的 5 GHz 设备上。
+## 在 UniFi 查看 Wi-Fi 客户端
+
+在 UniFi 的「设置 → WiFi」中，将与 R4 实际 SSID 同名的 WLAN 分配给这台 AP，并选择对应频段。例如，查看连接 `ImmortalWrt-5G` 的终端时，使用 5 GHz。UCG 下发配置后，代理按频段和完整 SSID 匹配 WLAN 编号，再通过 `iwinfo assoclist` 逐个 BSSID 上报关联终端。这个过程只读取 R4 的无线配置。页面可以显示终端 MAC、信号和速率。R4 能解析主机信息时还会上报 IP 和主机名。
+
+在 R4 执行 `be14-ucg-status` 可以核对匹配结果。每行显示本机 SSID、关联终端数和 WLAN 匹配状态。`no matching assignment` 表示已收到控制器的配置，但在该频段没有与本机 SSID 同名的可用 WLAN。把同名 WLAN 分配给这台 E7，保存后再次检查，状态应变为 `matched`。若显示 `awaiting controller WLAN settings`，代理还在等待已配对控制器的 WLAN 配置。
+
+代理上报每个活动 BSSID 的运行信道、可读取的运行带宽和无线接口累计收发字节。状态里的 `netifd` 显示已应用的带宽配置，`operating MHz` 显示驱动读数，`?` 表示暂时无法读取。UniFi 根据连续两次字节读数计算流量速率。对于 6 GHz，要在 UCG 看到该频段的终端，请把同名的 6 GHz WLAN 分配给这台 AP，并选择与 R4 一致的 WPA3 个人或增强开放式加密。
+
+要在 UCG 查看每台终端使用的应用，可以把一个测试 SSID 在 R4 上桥接到独立 VLAN，在上联网口放行该标签，并由 UCG 提供 DHCP 和默认网关。R4 对这个 VLAN 保留终端源地址，UCG 的「流量识别」即可分析经过网关的连接。在 UCG 按测试手机的 IP 核对应用和流量。R4 上的代理隧道若把流量封装到外部节点，UCG 在这条路径上看到的是隧道端点。[UniFi 流量识别说明](https://help.ui.com/hc/en-us/articles/12570783535383-UniFi-Gateway-Traffic-and-Device-Identification)
+
+## 在 LuCI 自动下发 WLAN
+
+在 UCG「设置 → WiFi」创建使用原生网络的独立 SSID，广播 AP 选已采用的 E7。在 R4「MTK → UniFi → 设置 → WLAN 配置下发」选择「自动下发 · 独立 AP」。在「独立 AP 上联网桥」选择直连 UCG 的网络，再选择该 WLAN 和频段。每个频段可以新建独立 AP，也可以选择已停用的备用 AP。保存后，测试终端通过所选网桥向 UCG 获取 DHCP 地址。
+
+例如，E7 通过 `lan` 采用，UCG 连接在 `wan · br-wan` 时，「管理接口」选 `lan`，「独立 AP 上联网桥」选 `wan`。代理会保存采用时的 E7 MAC。升级旧版时，如果切换管理接口后 E7 显示离线，而且本次启动还没有成功应答记录，请将管理接口选回采用时的接口。页面收到与这台 E7 匹配的 Inform 应答后会显示「已采用 · 在线」。
+
+自动模式按实际广播的 SSID 和频段上报客户端。UCG 撤下 WLAN 或启用 BE14 无法执行的接入策略（例如 MAC 白名单、定时开放或带标签的 VLAN）时，代理会停用对应的托管 AP。恢复支持的策略后会重新启用。原有主 SSID 继续使用本地配置。
+
+在这个 SSID 上可以用 UCG 的网关地址打开 UniFi Network。访问 R4 的 LuCI 时，使用「网络 → 接口」里上联网桥的 IPv4 地址。例如 UCG 为 `192.168.1.1`、R4 的 `br-wan` 为 `192.168.1.6` 时，两个后台分别位于这两个地址。UCG 单独分配给「BPI-R4 有线客户端」的地址用于有线设备记录。
+
+如果该网桥属于默认拒绝入站的 `wan` 防火墙区域，可以只授权一台管理终端。在 UCG 为该终端保留 DHCP 地址，在 R4「网络 → 防火墙 → 通信规则」新建 IPv4 入站规则。源区域选 `wan`，源 IP 填保留地址，目标选「本设备（输入）」，目标 IP 填 R4 的上联地址。协议选 TCP，目标端口填 LuCI 实际监听的端口（HTTP 通常为 80，HTTPS 通常为 443），动作选「接受」。
+
+## 保留原 Wi-Fi 并新增直连 UCG 的 Wi-Fi
+
+在「MTK → UniFi → 设置」中保存控制器的 Inform 地址，再打开「本地直连 UCG 的 Wi-Fi」。输入一个新的 SSID 和 WPA3 个人密码，勾选有空余接口的频段，点「保存并应用」。R4 自动按到控制器的实际路由选择上联网桥，核对网关和本地地址分配服务，并在选中的频段各增设一个独立 BSS。应用可能让相应频段短暂重连。R4 会核对实际广播的 SSID 和转发中的网桥端口，成功后确认配置，超时由 rpcd 回滚。可在同一窗口移除这次新增的 Wi-Fi。
+
+例如，原来的 `ImmortalWrt-5G` 接在 `br-lan`，继续走 R4 的 NAT 和 PassWall。连接新的 `BPI-R4-UCG` 时，终端经 `br-wan` 向 UCG 获取地址。启用 UCG 的流量识别后，经过它的直连会话可以按终端归属。代理隧道里的应用明细取决于代理端的可见信息。窗口中的「当前 Wi-Fi 接入路径」显示接口实际加入的网桥。
+
+## 手动绑定测试 WLAN
+
+在 UCG 创建一个普通、无 VLAN 标签的个人 WLAN，使用控制器实际下发的 WLAN ID。控制器可能使用数字编号或 24 位十六进制 ObjectId。在 R4 上选择已运行的独立测试 AP。其 UCI 节名须以 `be14_ucg_` 开头，`mode` 为 `ap`，`mldgroup` 显式为 `0`，并接到预定的测试网络。可用 `l1util list` 查看真实无线设备的 UCI 名称。例如 `be14_ucg_five` 可以绑定在已改名的 5 GHz 设备上。
 
 在同一个 `config agent 'main'` 段加入实际的 WLAN ID 和测试 AP 的节名，然后重启服务。每个频段可以列一个节，同一 WLAN 在 UCG 上也要启用相应频段。
 
