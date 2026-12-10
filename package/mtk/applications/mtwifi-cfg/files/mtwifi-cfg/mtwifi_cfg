@@ -50,27 +50,38 @@ function load_profile(path)
     return cfgs
 end
 
-function save_profile(cfgs, path)
-    if not cfgs then
-        return false
-    end
+-- Publish a complete DAT on the same filesystem, including when the configured
+-- profile is a symlink. A failed datconf commit only affects the private copy.
+local function publish_profile(path, original, fields, removed)
+    local target = fs.realpath(path)
+    if not target then return false end
+    local temp = target .. ".mtwifi." .. nixio.getpid()
+    os.remove(temp)
+    local flags = nixio.open_flags("rdwr", "creat", "excl")
+    local file = nixio.open(temp, flags, "600")
+    if not file then return false end
 
-    if not fs.chmod(path, "600") then
-        nixio.syslog("err", "mtwifi-cfg: cannot set profile permissions on " .. path)
-        return false
+    local ok = file:writeall(original) == #original
+    if ok and fields then
+        local obj = datconf.openfile(temp)
+        if obj then
+            obj:merge(fields)
+            for _, key in ipairs(removed or {}) do obj:unset(key) end
+            ok = obj:commit() == 0
+            obj:close()
+        else
+            ok = false
+        end
     end
-    local datobj = datconf.openfile(path)
-    if not datobj then return false end
-    datobj:merge(cfgs)
-    local result = datobj:commit()
-    datobj:close()
-    if result ~= 0 then
-        nixio.syslog("err", "mtwifi-cfg: cannot save profile " .. path)
-        return false
-    end
-
-    os.execute("sync")
-    return true
+    ok = ok and file:sync()
+    file:close()
+    local dir = ok and nixio.open(target:match("^(.*)/"), "r")
+    local renamed = dir and os.rename(temp, target)
+    ok = renamed and dir:sync()
+    if dir then dir:close() end
+    if not renamed then os.remove(temp) end
+    if not ok then nixio.syslog("err", "mtwifi-cfg: cannot publish profile " .. path) end
+    return ok, renamed
 end
 
 local function whnat_groups()
@@ -97,8 +108,7 @@ local function whnat_value(group)
 end
 
 -- The netifd wrapper and boot service serialize all writers with mtwifi.lock.
--- Stage every DAT edit before the first write. datconf can truncate on failure,
--- so keep the exact original bytes, including comments, for every touched file.
+-- Keep the original bytes for rollback if a later profile or WHNAT update fails.
 local function stage_profile(changes, path, fields)
     local entry = changes[path]
     if not entry then
@@ -118,15 +128,9 @@ local function restore_profiles(changes)
     local restored = true
     for path, entry in pairs(changes) do
         if entry.written then
-            local temporary = path .. ".mtwifi-restore"
-            local file = io.open(temporary, "wb")
-            local ok = file and fs.chmod(temporary, "600") and file:write(entry.original)
-            if file and not file:close() then ok = false end
-            if ok and os.rename(temporary, path) then
+            if publish_profile(path, entry.original) then
                 entry.written = false
             else
-                os.remove(temporary)
-                nixio.syslog("err", "mtwifi-cfg: cannot restore " .. path)
                 restored = false
             end
         end
@@ -136,8 +140,9 @@ end
 
 local function commit_profiles(changes)
     for path, entry in pairs(changes) do
-        entry.written = true
-        if not save_profile(entry.fields, path) then
+        local ok, renamed = publish_profile(path, entry.original, entry.fields, entry.removed)
+        entry.written = renamed
+        if not ok then
             restore_profiles(changes)
             return false
         end
@@ -460,15 +465,29 @@ function mtwifi_down(devname, cfg)
     if not dev then return reset_vifs, false end
 
     local ok = stop_dot1x(dev)
-    for _,vif in ipairs(string.split(utils.read_pipe("ls /sys/class/net"), "\n")) do
-        if (vif_status(vif) == "up" and vif_in_dev(vif, dev)) then
-            nixio.syslog("info", "mtwifi-cfg: down vif: "..vif)
-            if not ifdown(vif) then ok = false end
-            if cfg and devname ~= cfg.device then
-                reset_vifs[#reset_vifs+1] = vif
-            end
+    local active = {}
+    for _, vif in ipairs(string.split(utils.read_pipe("ls /sys/class/net"), "\n")) do
+        if vif_in_dev(vif, dev) and vif_status(vif) == "up" then
+            active[#active + 1] = vif
         end
     end
+    -- Restore in primary-first order. Close secondary BSS and station devices
+    -- before their primary interface tears down shared driver resources.
+    table.sort(active, function(a, b)
+        if a == dev.main_ifname or b == dev.main_ifname then return a ~= b and a == dev.main_ifname end
+        return a < b
+    end)
+    for i = #active, 1, -1 do
+        local vif = active[i]
+        if vif == dev.main_ifname and not ok then break end
+        nixio.syslog("info", "mtwifi-cfg: down vif: "..vif)
+        if ifdown(vif) then
+            table.insert(reset_vifs, 1, vif)
+        else
+            ok = false
+        end
+    end
+    if not cfg or devname == cfg.device then return {}, ok end
     return reset_vifs, ok
 end
 
@@ -1096,8 +1115,14 @@ function mtwifi_cfg_setup(argv)
 
     -- MldGroup is intentionally excluded: an unset UI value preserves the
     -- profile token, while an explicit group is written in the AP loop below.
+    local be14 = dev.INDEX == "MT7990"
+    local removed_pp = {}
     for k,v in pairs(defs.vif_cfgs) do
-        if k ~= "MldGroup" then
+        if be14 and (k:match("^PpOfdma") or k:match("^PpMuMimo")) then
+            -- The BE14 firmware rejects PP MU overrides. Use normal MU controls.
+            dats[k] = nil
+            if dats_orig[k] ~= nil then table.insert(removed_pp, k) end
+        elseif k ~= "MldGroup" then
             dats[k] = ""
             for i = 1, bssid_num do
                 dats[k] = utils.token_set(dats[k], i, v)
@@ -1140,6 +1165,10 @@ function mtwifi_cfg_setup(argv)
 
     -- setup vif cfgs
     local eap_bridges, ownip = {}, nil
+    local previous_pwe, pwe_methods = {}, {}
+    for token in ((dats.PweMethod or "") .. ";"):gmatch("([^;]*);") do
+        previous_pwe[#previous_pwe + 1] = token
+    end
     local apidx = 1
     for _, v in ipairs(ordered_vifs(cfg)) do
         if v.config.mode == "ap" then
@@ -1193,24 +1222,33 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "HT_AMSDU", v.config.amsdu)
             set_dat(dats, apidx, "HT_AutoBA", v.config.autoba)
             set_dat(dats, apidx, "APSDCapable", v.config.uapsd)
+            if dats.UAPSDCapable then
+                dats.UAPSDCapable = dats.APSDCapable
+            end
+            set_dat(dats, apidx, "SaeAntiClogging", v.config.sae_anti_clogging)
+            set_dat(dats, apidx, "SaeSync", v.config.sae_sync)
+            set_dat(dats, apidx, "Prefer5GHz", v.config.prefer_5ghz)
+            local beacon_name = v.config.beacon_ap_name
+            if type(beacon_name) == "string" and #beacon_name <= 64 and #beacon_name % 2 == 0
+                    and beacon_name:match("^%x+$") then
+                set_idx_dat(dats, apidx, "BeaconApName", beacon_name)
+            end
             set_dat(dats, apidx, "RTSThreshold", v.config.rts)
             set_dat(dats, apidx, "FragThreshold",v.config.frag)
             set_dat(dats, apidx, "DtimPeriod",v.config.dtim_period)
             set_dat(dats, apidx, "WirelessMode", WirelessMode)
             set_dat(dats, apidx, "WNMEnable", v.config.bss_transition)
 
-            if is_be_mode(cfg) then
-                set_dat(dats, apidx, "PpMuMimoDlEnable", not v.config.mumimo_dl and 0 or 1)
-                set_dat(dats, apidx, "PpMuMimoUlEnable", not v.config.mumimo_ul and 0 or 1)
-                set_dat(dats, apidx, "PpOfdmaDlEnable", v.config.ofdma_dl)
-                set_dat(dats, apidx, "PpOfdmaUlEnable", v.config.ofdma_ul)
-                set_dat(dats, apidx, "HT_BAWinSize", 1024)
-            elseif is_ax_mode(cfg) then
-                set_dat(dats, apidx, "MuMimoDlEnable", not v.config.mumimo_dl and 0 or 1)
-                set_dat(dats, apidx, "MuMimoUlEnable", not v.config.mumimo_ul and 0 or 1)
-                set_dat(dats, apidx, "MuOfdmaDlEnable", v.config.ofdma_dl)
-                set_dat(dats, apidx, "MuOfdmaUlEnable", v.config.ofdma_ul)
-                set_dat(dats, apidx, "HT_BAWinSize", 256)
+            if is_be_mode(cfg) or is_ax_mode(cfg) then
+                local eht = is_be_mode(cfg)
+                local pp = eht and not be14
+                local mimo = pp and "PpMuMimo" or "MuMimo"
+                local ofdma = pp and "PpOfdma" or "MuOfdma"
+                set_dat(dats, apidx, mimo .. "DlEnable", v.config.mumimo_dl or 0)
+                set_dat(dats, apidx, mimo .. "UlEnable", v.config.mumimo_ul or 0)
+                set_dat(dats, apidx, ofdma .. "DlEnable", v.config.ofdma_dl)
+                set_dat(dats, apidx, ofdma .. "UlEnable", v.config.ofdma_ul)
+                set_dat(dats, apidx, "HT_BAWinSize", eht and 1024 or 256)
             else
                 set_dat(dats, apidx, "HT_BAWinSize", 64)
             end
@@ -1225,12 +1263,16 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "PMFMFPC", security.pmf > 0 and 1 or 0)
             set_dat(dats, apidx, "PMFMFPR", security.pmf == 2 and 1 or 0)
 
-            if cfg.config.band == "6g" then
-                -- SAE hash-to-element and PMF are required on 6 GHz.
-                set_dat(dats, apidx, "PweMethod", 2)
-            end
+            -- Write a PWE token for every BSS. A newly added secondary AP may
+            -- have no template slot. All SAE links of an MLD must support H2E.
+            local sae_mld = effective_group and effective_group > 0 and authmode == "WPA3PSK"
+            local saved = previous_pwe[apidx]
+            pwe_methods[apidx] = (cfg.config.band == "6g" or sae_mld) and "2" or
+                (saved == "1" or saved == "2") and saved or "0"
 
-            if not (authmode == "OPEN" or authmode == "OWE") and tonumber(v.config.wpa_group_rekey or 3600) ~= 0 then
+            if tonumber(v.config.wpa_group_rekey) == 0 then
+                set_dat(dats, apidx, "RekeyMethod", "DISABLE")
+            elseif authmode ~= "OPEN" and (authmode ~= "OWE" or v.config.wpa_group_rekey ~= nil) then
                 set_dat(dats, apidx, "RekeyMethod", "TIME")
             else
                 set_dat(dats, apidx, "RekeyMethod", "DISABLE")
@@ -1239,6 +1281,7 @@ function mtwifi_cfg_setup(argv)
             apidx = apidx + 1
         end
     end
+    dats.PweMethod = table.concat(pwe_methods, ";")
 
     if ownip then
         local names = {}
@@ -1286,7 +1329,9 @@ function mtwifi_cfg_setup(argv)
             return false
         end
     end
-    if not stage_profile(changes, profile, dats) or not commit_profiles(changes) then return false end
+    if not stage_profile(changes, profile, dats) then return false end
+    changes[profile].removed = removed_pp
+    if not commit_profiles(changes) then return false end
     local is_dbdc = string.find(profile, "dbdc") ~= nil
     local function recover()
         local _, stopped = mtwifi_down(devname)

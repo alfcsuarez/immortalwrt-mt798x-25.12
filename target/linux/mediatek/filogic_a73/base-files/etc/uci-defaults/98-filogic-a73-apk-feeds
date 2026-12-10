@@ -8,7 +8,7 @@ public="(https?://downloads\.immortalwrt\.org|$mirror)"
 legacy="(http://downloads\.immortalwrt\.org|$mirror)"
 release='/+releases/25\.12-SNAPSHOT/+'
 end='/packages\.adb[[:space:]]*$'
-unpublished="${entry}${public}${release}(targets/mediatek/filogic_a73/(packages|kmods/[^/[:space:]]+)|packages/aarch64_cortex-a53/video)${end}"
+unpublished="${entry}${public}${release}(targets/mediatek/filogic_(hwifi_)?a73/(packages|kmods/[^/[:space:]]+)|packages/aarch64_cortex-a53/video)${end}"
 shared="${entry}${legacy}${release}packages/aarch64_cortex-a53/(base|luci|packages|routing|telephony)${end}"
 
 for file in /etc/apk/repositories /etc/apk/repositories.d/*.list; do

@@ -13,6 +13,7 @@ from radio_stats import add_radio_measurements
 # checks these per-radio flags before assigning WPA3 WLANs to a device.
 RADIO_CAPS2_SAE = 1 << 0
 RADIO_CAPS2_OWE = 1 << 3
+RADIO_CAPS2_MLO = 1 << 10
 
 
 def wext_radio(ifname, band):
@@ -86,7 +87,7 @@ def radio_mode(row):
 
 
 def interface_counters(ifnames):
-    # /proc/net/dev and sysfs expose the same kernel net_device counters.
+    # Keep /proc/net/dev semantics on both read paths (RX drop includes missed).
     # Keep byte and packet totals as 64-bit counters for both BSS and Ethernet ports.
     counters = {}
     try:
@@ -112,13 +113,22 @@ def interface_counters(ifnames):
         fields = {f"{direction}_{field}": f"{direction}_{field}" for direction in ("rx", "tx")
                   for field in ("bytes", "packets", "errors", "dropped")}
         fields.update(rx_multicast="multicast", tx_collisions="collisions")
+        sample = {}
+        fields["rx_missed_errors"] = "rx_missed_errors"
         for key, filename in fields.items():
             try:
                 value = (stats / filename).read_text().strip()
             except OSError:
                 continue
             if value.isdecimal():
-                counters.setdefault(name, {})[key] = int(value)
+                sample[key] = int(value)
+        missed = sample.pop("rx_missed_errors", None)
+        if missed is None:
+            sample.pop("rx_dropped", None)
+        elif "rx_dropped" in sample:
+            sample["rx_dropped"] += missed
+        if sample:
+            counters[name] = sample
     return counters
 
 
@@ -140,7 +150,11 @@ def wireless_report(snapshot, learned, surveys=None):
         row = snapshot["radios"][band]
         mode, configured_width, widths[band] = radio_mode(row)
         radio = {k: row[k] for k in ("name", "radio", "channel", "tx_power", "up") if k in row}
-        radio["radio_caps2"] = RADIO_CAPS2_SAE | RADIO_CAPS2_OWE
+        if mode is not None:
+            # This is a complete bitmap; missing mode is not a negative MLO observation.
+            radio["radio_caps2"] = RADIO_CAPS2_SAE | RADIO_CAPS2_OWE
+            if mode == "EHT":
+                radio["radio_caps2"] |= RADIO_CAPS2_MLO
         if configured_width:
             radio["ht"] = str(configured_width)
         if mode:
@@ -159,11 +173,9 @@ def wireless_report(snapshot, learned, surveys=None):
         entry = {k: ap[k] for k in ("name", "radio", "radio_name", "essid", "bssid",
                                     "channel", "up", "tx_power") if k in ap}
         entry["usage"] = "user"
-        bound = snapshot["bindings"].get(band, {})
-        if not snapshot.get("automatic") and bound.get("section") == ap["section"] and snapshot["wlan_id"]:
-            entry["id"] = snapshot["wlan_id"]
-        elif names[band, ssid] == 1:
-            # The radio can still be broadcasting the old WLAN while a new binding is pending.
+        # A provisioned WLAN ID is a requested configuration, not proof of
+        # which WLAN this interface is broadcasting during a transition.
+        if names[band, ssid] == 1:
             ident = learned.get(band, {}).get(ssid)
             if ident:
                 entry["id"] = ident

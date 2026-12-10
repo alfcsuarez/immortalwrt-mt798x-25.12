@@ -564,8 +564,8 @@ static int qmipciedevice_detect(char **pp_qmichannel, char **pp_usbnet_adapter)
 
         struct dirent *subent = NULL;
         DIR *psubDir;
-        char idVendor[4 + 1] = {0};
-        char idDevice[4 + 1] = {0};
+        char idVendor[6 + 1] = {0};
+        char idDevice[6 + 1] = {0};
         char tempNetpath[256] = {0};
         int fd = 0;
         char netcard[32] = "\0";
@@ -635,7 +635,8 @@ static int qmipciedevice_detect(char **pp_qmichannel, char **pp_usbnet_adapter)
     while ((ent = readdir(pDir)) != NULL) {
     if ( strncmp(ent->d_name, "mhi_QMI", strlen("mhi_QMI")) == 0 ) {
         *pp_qmichannel = (char *)malloc(32);
-        sprintf(*pp_qmichannel, "/dev/%s", ent->d_name);
+        if (*pp_qmichannel)
+            snprintf(*pp_qmichannel, 32, "/dev/%.26s", ent->d_name);
         dbg_time("Find qmichannel = %s", *pp_qmichannel);
         break;
         }
@@ -830,7 +831,8 @@ static int qmidevice_detect(char **pp_qmichannel, char **pp_usbnet_adapter,PROFI
         char net_path[255*2];
 
         *pp_qmichannel = (char *)malloc(32);
-        sprintf(*pp_qmichannel, "/dev/%s", ent->d_name);
+        if (*pp_qmichannel)
+            snprintf(*pp_qmichannel, 32, "/dev/%.26s", ent->d_name);
         dbg_time("Find qmichannel = %s", *pp_qmichannel);
 
         if (strncmp(ent->d_name, "cdc-wdm", strlen("cdc-wdm")) == 0)
@@ -924,7 +926,7 @@ void *thread_socket_server(void *args)
     struct sockaddr_un serv_addr;
     struct sockaddr_un cli_addr;
     socklen_t len = sizeof(serv_addr);
-    sprintf(fibo_dial_filepath,"/tmp/fibocom_dial_%d",*(int*)args);
+    snprintf(fibo_dial_filepath, sizeof(fibo_dial_filepath), "/tmp/fibocom_dial_%d", *(int*)args);
     char* msg = "receive quit request\n";
     if ((socket_server_fd = socket(AF_UNIX,SOCK_STREAM,0))< 0)
     {
@@ -995,7 +997,7 @@ int startSocketclient(int pdpindex)
     int rv = -1;
     struct sockaddr_un servaddr;
     char fibo_dial_filepath[100] = {0};
-    sprintf(fibo_dial_filepath,"/tmp/fibocom_dial_%d",pdpindex);
+    snprintf(fibo_dial_filepath, sizeof(fibo_dial_filepath), "/tmp/fibocom_dial_%d", pdpindex);
     dbg_time("enter startSocketclient %s.",fibo_dial_filepath);
     char* message = "fibocom-dial quit request";
     char buf[1024];

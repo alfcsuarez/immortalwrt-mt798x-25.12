@@ -13,7 +13,7 @@ try_version() {
 
 try_git() {
 	REBOOT=ee53a240ac902dc83209008a2671e7fdcf55957a
-	SDK_REVISION=r6
+	SDK_REVISION=r2
 	git rev-parse --git-dir >/dev/null 2>&1 || return 1
 
 	[ -n "$GET_REV" ] || GET_REV="HEAD"

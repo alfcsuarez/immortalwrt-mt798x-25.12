@@ -154,7 +154,7 @@ Fix this by:
  #include <linux/rcupdate.h>
  #include <linux/netfilter_ipv6.h>
  #include <linux/of.h>
-@@ -281,7 +283,7 @@
+@@ -276,7 +278,7 @@
  {
  	struct net_device *master_dev = dev;
  	const struct dsa_port *dp;
@@ -162,9 +162,9 @@ Fix this by:
 +	struct foe_entry *entry, *match, snapshot;
  	u64 account_generation = 0;
  	struct mtk_mac *mac;
- 	bool match_dev = false;
-@@ -305,27 +307,32 @@
- 			dsa_tag = BIT(port_id);
+ 	bool match_dev = false, tag_8021q = false;
+@@ -300,27 +302,32 @@
+ 		dsa_tag = tag_8021q ? dsa_tag_8021q_standalone_vid(dp) : BIT(port_id);
  	}
  	for (i = 0; i < CFG_PPE_NUM; i++) {
 +		if (!hnat_priv->foe_table_cpu[i])
@@ -190,13 +190,13 @@ Fix this by:
 +			match_dev = (IS_IPV4_GRP(match)) ? match->ipv4_hnapt.iblk2.dp == gmac :
 +							   match->ipv6_5t_route.iblk2.dp == gmac;
  			if (match_dev && port_id >= 0) {
- 				if (0) {
+ 				if (tag_8021q) {
 -					match_dev = (IS_IPV4_GRP(entry)) ?
--						entry->ipv4_hnapt.vlan1 == dsa_tag :
--						entry->ipv6_5t_route.vlan1 == dsa_tag;
+-						(entry->ipv4_hnapt.vlan1 & VLAN_VID_MASK) == dsa_tag :
+-						(entry->ipv6_5t_route.vlan1 & VLAN_VID_MASK) == dsa_tag;
 +					match_dev = (IS_IPV4_GRP(match)) ?
-+						match->ipv4_hnapt.vlan1 == dsa_tag :
-+						match->ipv6_5t_route.vlan1 == dsa_tag;
++						(match->ipv4_hnapt.vlan1 & VLAN_VID_MASK) == dsa_tag :
++						(match->ipv6_5t_route.vlan1 & VLAN_VID_MASK) == dsa_tag;
  				} else {
 -					match_dev = (IS_IPV4_GRP(entry)) ?
 -						!!(entry->ipv4_hnapt.etype & dsa_tag) :

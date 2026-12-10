@@ -104,7 +104,7 @@ struct channel_list_basic {
 #define MODE_EHT_ER_SU	13
 #define MODE_EHT_TB	14
 #define MODE_EHT_MU	15
-#define MODE_UNKNOWN 255
+#define MODE_UNKNOWN 12
 
 #define MODE_HE_SU_REMAPPING  5
 #define MODE_HE_EXTSU_REMAPPING  6

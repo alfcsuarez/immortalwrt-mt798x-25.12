@@ -1,0 +1,20 @@
+Subject: [PATCH] net: sfp: prevent state work from requeueing after shutdown
+
+Permanently disable the poll and timeout work during final shutdown.
+The timeout path can otherwise rearm an already drained poll. Keep
+normal hotplug and module removal unchanged.
+
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -3335,8 +3335,9 @@
+ 		devm_free_irq(sfp->dev, sfp->gpio_irq[i], sfp);
+ 	}
+ 
+-	cancel_delayed_work_sync(&sfp->poll);
+-	cancel_delayed_work_sync(&sfp->timeout);
++	/* A pending state-machine timeout can requeue the poll worker. */
++	disable_delayed_work_sync(&sfp->poll);
++	disable_delayed_work_sync(&sfp->timeout);
+ 	sfp_hwmon_remove(sfp);
+ }
+ 

@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=31
+PKG_RELEASE:=41
 P4REV:=
 PKG_VERSION:=24.10.20261104
 PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-25.12/main/dl
@@ -16,6 +16,10 @@ PKG_HASH:=3afc9471cd5acd18c5dbf232c3842ae18ad197dba70fa8c9ba27f3f6779e6bb5
 PKG_BIN_SOURCE:=mtk-r4-wifi-f5bd1d7389c8-bin.tar.xz
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)
 PKG_EXTMOD_SUBDIRS:=mt_wifi_ap
+
+BE14_IDENTITY:=$(if $(filter y,$(CONFIG_MTK_WIFI7_CFG80211_SUPPORT)),,$(and $(filter y,$(CONFIG_MTK_WIFI7_OSAL_SUPPORT)),$(filter y,$(CONFIG_MTK_WIFI7_DOT11_EHT_BE))))
+PKG_PREPARED_DEPENDS+=CONFIG_MTK_WIFI7_CFG80211_SUPPORT CONFIG_MTK_WIFI7_OSAL_SUPPORT CONFIG_MTK_WIFI7_DOT11_EHT_BE
+PKG_FILE_DEPENDS+=$(CURDIR)/patches-wext-be14/
 
 PKG_KCONFIG:= \
 	AP_SUPPORT \
@@ -310,9 +314,16 @@ define Download/r4-wifi-bin
 endef
 $(eval $(call Download,r4-wifi-bin))
 
+ifeq ($(BE14_IDENTITY),y)
+  define Build/PatchBe14Identity
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-wext-be14,wext-be14/)
+  endef
+endif
+
 define Build/Prepare
 	$(call Build/Prepare/Default)
 	$(TAR) -xf $(DL_DIR)/$(PKG_BIN_SOURCE) -C $(PKG_BUILD_DIR)/
+	$(call Build/PatchBe14Identity)
 endef
 
 TAR_CMD=$(HOST_TAR) -C $(1)/ $(TAR_OPTIONS)
@@ -324,6 +335,9 @@ BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
 		$(KERNEL_BUILD_DIR)/mac80211-regular/backports-*))))
 
 define KernelPackage/mt_wifi7
+ifeq ($(BE14_IDENTITY),y)
+  PROVIDES:=be14-wext-identity-abi2 be14-wext-identity-abi2-lifetime
+endif
   CATEGORY:=MTK Properties
   TITLE:=MTK wifi7 AP driver
 ifneq ($(CONFIG_MTK_WIFI7_CFG80211_SUPPORT),y)
@@ -504,9 +518,6 @@ ifeq ($(CONFIG_MTK_WIFI7_CHIP_BLACKHAWK),y)
 endif
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/wifi_e2p.init $(1)/etc/init.d/wifi_e2p
-ifeq ($(CONFIG_MTK_WIFI7_SEL_DUAL_BAND_SUPPORT),y)
-	$(INSTALL_BIN) ./files/wifi_e2p_sdb.init $(1)/etc/init.d/wifi_e2p
-endif
 	$(INSTALL_BIN) ./files/wifi_testmode.init $(1)/etc/init.d/wifi_testmode
 	$(INSTALL_BIN) ./files/wifi_fw_path.init $(1)/etc/init.d/wifi_fw_path
 	$(INSTALL_BIN) ./files/wifi_msp.init $(1)/etc/init.d/wifi_msp

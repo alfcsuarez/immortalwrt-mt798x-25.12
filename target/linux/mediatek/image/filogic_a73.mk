@@ -73,11 +73,17 @@ define Device/arcadyan_mozart
 endef
 TARGET_DEVICES += arcadyan_mozart
 
+define Build/check-r4-recovery-size
+	@test "$$(stat -c %s "$@")" -le $$((44 * 1024 * 1024)) || { \
+		echo "BPI-R4 SD recovery FIT exceeds its 32 MiB GPT partition" >&2; exit 1; \
+	}
+endef
+
 define Device/bananapi_bpi-r4
   DEVICE_MODEL := BPi-R4
   DEVICE_DTS := mt7988a-bananapi-bpi-r4
   DEVICE_DTS_CONFIG := config-mt7988a-bananapi-bpi-r4
-  $(call Device/bananapi_bpi-r4-common)
+  $(call Device/bananapi_bpi-r4-common,$(CONFIG_TARGET_ROOTFS_INITRAMFS))
   DEVICE_PACKAGES += kmod-nvme
   # A73 retains the original eth1/eth2 names and the 1.0 config schema.
   DEVICE_COMPAT_VERSION := 1.0
@@ -107,6 +113,9 @@ define Device/bananapi_bpi-r4-common
   ARTIFACT/sdcard.img.gz	:= mt798x-gpt sdmmc |\
 				   pad-to 17k | mt7988-bl2 sdmmc-comb |\
 				   pad-to 6656k | mt7988-bl31-uboot $$(DEVICE_NAME)-sdmmc |\
+				$(if $(1),\
+				   pad-to 12M | append-image-stage initramfs-recovery.itb | check-r4-recovery-size |\
+				) \
 				   pad-to 44M | mt7988-bl2 spim-nand-ubi-comb |\
 				   pad-to 45M | mt7988-bl31-uboot $$(DEVICE_NAME)-snand |\
 				   pad-to 51M | mt7988-bl2 emmc-comb |\
@@ -119,7 +128,7 @@ define Device/bananapi_bpi-r4-common
   IMAGE_SIZE := $$(shell expr 64 + $$(CONFIG_TARGET_ROOTFS_PARTSIZE))m
   KERNEL			:= kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
-	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
+	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb $(if $(1),external-with-initrd,with-initrd) | pad-to 64k
   IMAGE/sysupgrade.itb := append-kernel | fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-with-rootfs | pad-rootfs | append-metadata
 endef
 

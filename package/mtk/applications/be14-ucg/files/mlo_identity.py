@@ -1,0 +1,430 @@
+"""Apply live per-BSS peer MLD identities to an outgoing UCG inform only."""
+from collections import defaultdict
+from pathlib import Path
+import fcntl
+import json
+import re
+import socket
+import struct
+import subprocess
+
+_REQ = struct.Struct("@16sPHH")
+_SIZE = 4 + 544 * 18
+_IFACE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
+
+
+def live_links(sock, iface, bssid):
+    # A short request makes the old hardened driver return E2BIG cheaply.
+    # Reserve the full WEXT u16 maximum in case of an older, unbounded driver.
+    from array import array
+    if not _IFACE.fullmatch(iface):
+        return {}
+    buf = array("B", bytes(65535))
+    req = bytearray(_REQ.pack(iface.encode(), buf.buffer_info()[0], _SIZE, 0x4d31).ljust(32, b"\0"))
+    try:
+        fcntl.ioctl(sock, 0x8bff, req)  # RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT
+    except OSError:
+        return {}
+    length = _REQ.unpack_from(req)[2]
+    if not 4 <= length <= _SIZE or bytes(buf[:4]) != b"BML1" or (length - 4) % 18:
+        return {}
+    owners = defaultdict(set)
+    for ap, link, owner in struct.iter_unpack("6s6s6s", bytes(buf[4:length])):
+        if any(m[0] & 1 or m == bytes(6) for m in (ap, link, owner)):
+            continue
+        if ap.hex(":") == bssid and ap not in (link, owner):
+            owners[link.hex(":")].add(owner.hex(":"))
+    return {link: next(iter(ids)) for link, ids in owners.items() if len(ids) == 1}
+
+
+def network_scope(ifaces):
+    # Never infer identity from L3 hints. For VLAN-aware bridges only a single
+    # unambiguous PVID is usable; trunk or dynamic/unknown membership fails closed.
+    scope, filtered = {}, {}
+    for iface in ifaces:
+        if not _IFACE.fullmatch(iface):
+            continue
+        try:
+            master = (Path("/sys/class/net") / iface / "master").readlink().name
+            mode = (Path("/sys/class/net") / master / "bridge/vlan_filtering").read_text().strip()
+        except OSError:
+            continue
+        if mode == "0":
+            scope[iface] = (master, None)
+        elif mode == "1":
+            filtered[iface] = master
+    if filtered:
+        try:
+            rows = json.loads(subprocess.check_output(["bridge", "-j", "vlan", "show"],
+                              timeout=1, stderr=subprocess.DEVNULL))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return scope
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict):
+                continue
+            iface, vlans = row.get("ifname"), row.get("vlans")
+            if iface not in filtered or not isinstance(vlans, list) or len(vlans) != 1:
+                continue
+            v = vlans[0]
+            if not isinstance(v, dict):
+                continue
+            vid = v.get("vlan")
+            if type(vid) is int and 1 <= vid <= 4094 and v.get("vlanEnd", vid) == vid and "PVID" in (v.get("flags") or []):
+                scope[iface] = (filtered[iface], vid)
+    return scope
+
+
+def normalize(report, query=None, scopes=network_scope):
+    # Older LuCI versions have no pre-census token. Keep their physical-link
+    # display, without probing an unadvertised driver or claiming deduplication.
+    if query is None:
+        return report
+    vaps = [v for v in report.get("vap_table", ()) if v.get("sta_table")]
+    if not vaps:
+        return report
+    matches = []
+    confirmed = set()
+    raw = defaultdict(list)
+    bssids = {v.get("bssid") for v in report["vap_table"]}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for v in vaps:
+                lookup = query(sock, v["name"], v.get("bssid"))
+                for sta in v["sta_table"]:
+                    link = sta["mac"]
+                    raw[link].append(v)
+                    owner = lookup.get(link)
+                    if owner == link:
+                        confirmed.add((v["name"], link))
+                    if owner and owner != link and owner not in bssids:
+                        matches.append((owner, link, v, sta))
+    except OSError:
+        return report
+    if not matches:
+        return report
+    scope = scopes({v["name"] for v in vaps})
+    by_owner = defaultdict(list)
+    for row in matches:
+        by_owner[row[0]].append(row)
+    by_link = {r[1] for r in matches}
+    aliases = {}
+    for owner, rows in by_owner.items():
+        # An owner can itself equal the setup-link MAC. Accept that row only
+        # if the driver also marked it as the same current MLD (below).
+        related = raw.get(owner, [])
+        if any((v["name"], owner) not in confirmed for v in related):
+            continue
+        group = [r[2] for r in rows] + related
+        ports = [v["name"] for v in group]
+        domains = {(v.get("essid"), v.get("id"), scope.get(v["name"])) for v in group}
+        if (len(domains) != 1 or any(p not in scope for p in ports) or
+                len(ports) != len(set(ports)) or any(len(raw[r[1]]) != 1 for r in rows)
+                or owner in by_link or any(r[1] in by_owner for r in rows)):
+            continue
+        for _, link, _, sta in rows:
+            aliases[link] = sta["mac"] = owner
+    if not aliases:
+        return report
+
+    clients = defaultdict(set)
+    for v in vaps:
+        clients[v["radio"]].update(s["mac"] for s in v["sta_table"])
+    for table in ("radio_table", "radio_table_stats"):
+        for r in report.get(table, ()):
+            if "num_sta" in r:
+                r["num_sta"] = len(clients[r["radio"]])
+    if "num_sta" in report:
+        report["num_sta"] = len(set().union(*clients.values()))
+    fp = report.get("fingerprints")
+    if fp and "hosts" in fp:
+        models = defaultdict(list)
+        for host in fp["hosts"]:
+            addr = aliases.get(host["mac"], host["mac"])
+            models[addr].append(dict(host, mac=addr))
+        fp["hosts"] = [hs[0] for _, hs in sorted(models.items()) if all(h == hs[0] for h in hs)]
+    return report
+
+
+# BML2 is distinct from BML1: an old driver, absent role, partial result or
+# unsupported flag is never evidence that this is an ordinary station.
+_ABI_PATH = Path("/sys/module/mt_wifi/parameters/be14_identity_abi")
+_HEADER = struct.Struct("<4sQ")
+_PEER = struct.Struct("<6s6s6sBQQ")
+_MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
+
+
+def runtime_abi():
+    try:
+        data = _ABI_PATH.read_bytes()
+    except OSError:
+        return None
+    return 2 if data in (b"2", b"2\n") else None
+
+
+def _unicast(v):
+    return isinstance(v, str) and _MAC.fullmatch(v) and not int(v[:2], 16) & 1 and v != "00:00:00:00:00:00"
+
+
+def _port(v):
+    n, b, s, r = (v.get(k) for k in ("name", "bssid", "essid", "radio"))
+    if isinstance(n, str) and _IFACE.fullmatch(n) and _unicast(b) and isinstance(s, str) and s and r in ("ng", "na", "6e"):
+        return n, b, s, r
+
+
+def _live_roles(sock, iface, bssid):
+    from array import array
+    cap = _HEADER.size + 544 * _PEER.size
+    buf = array("B", bytes(65535))
+    req = bytearray(_REQ.pack(iface.encode(), buf.buffer_info()[0], cap, 0x4d32).ljust(32, b"\0"))
+    fcntl.ioctl(sock, 0x8bff, req)
+    size = _REQ.unpack_from(req)[2]
+    if not _HEADER.size <= size <= cap or (size - _HEADER.size) % _PEER.size:
+        return None
+    magic, cookie = _HEADER.unpack_from(buf)
+    if magic != b"BML2" or not cookie:
+        return None
+    out = {}
+    for ap, raw_link, raw_owner, role, gen, ticket in _PEER.iter_unpack(bytes(buf[_HEADER.size:size])):
+        link, owner = raw_link.hex(":"), raw_owner.hex(":")
+        if (ap.hex(":") != bssid or not _unicast(link) or link in out or link == bssid
+                or role not in (0, 1, 2) or (role == 0 and (gen or any(raw_owner)))
+                or (role != 0 and (not gen or not _unicast(owner) or owner == bssid))
+                or (role == 1 and owner != link) or bool(ticket) != (role == 2)):
+            return None
+        out[link] = (role, owner, gen, ticket)
+    return cookie, out
+
+
+def _census(ports, query=_live_roles, scopes=network_scope):
+    out = {}
+    if ports and runtime_abi() == 2:
+        try:
+            dom = scopes({p[0] for p in ports})
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                for p in ports:
+                    try:
+                        idx = socket.if_nametoindex(p[0])
+                        result = query(sock, p[0], p[1])
+                        if idx != socket.if_nametoindex(p[0]):
+                            continue
+                    except OSError:
+                        continue
+                    if result is not None:
+                        cookie, records = result
+                        out[p] = (idx, dom.get(p[0]), cookie, records)
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+            pass
+    if len({v[2] for v in out.values()}) > 1:
+        return {}  # module switched between BSS queries
+    return out
+
+
+class InformIdentity:
+    def __init__(self, sample=None, track_vap_links=False):
+        self.ports = {}
+        self.sample = sample or _census
+        self.track_vap_links = bool(track_vap_links)
+
+    def before(self):
+        return {p: (self.ports[p], v) for p, v in self.sample(self.ports).items()}
+
+    def remember(self, aps):
+        # Only the identities of AP interfaces are kept between polls.
+        self.ports = {p: v.get("identity_network") for v in aps if v.get("sta_table") and (p := _port(v))}
+
+    def finish(self, report, before, static_networks):
+        counts = {} if self.track_vap_links else None
+        self.vap_link_counts = counts
+        vaps = report.get("vap_table", ())
+        if runtime_abi() != 2:
+            for table in ("vap_table", "radio_table", "radio_table_stats"):
+                for entry in report.get(table, ()):
+                    entry.pop("num_sta", None)
+                    if table == "vap_table":
+                        entry.pop("sta_table", None)
+            report.pop("num_sta", None)
+            report.pop("fingerprints", None)
+            return report
+        rows, keys, raw = {}, defaultdict(list), defaultdict(list)
+        tickets = defaultdict(list)
+        names, bssids = defaultdict(list), defaultdict(list)
+        bad, partial, ports = set(), set(), set()
+        for i, v in enumerate(vaps):
+            p = _port(v)
+            if isinstance(v.get("name"), str):
+                names[v["name"]].append(i)
+            if isinstance(v.get("bssid"), str):
+                bssids[v["bssid"]].append(i)
+            if "sta_table" not in v:
+                partial.add(v["radio"])
+            elif isinstance(v["sta_table"], list) and p:
+                ports.add(p)
+        ports = {p for p in ports if len(names[p[0]]) == 1 and len(bssids[p[1]]) == 1}
+        after = self.sample(ports)
+        for i, v in enumerate(vaps):
+            p, ss = _port(v), v.get("sta_table")
+            if ss is None:
+                continue
+            if isinstance(ss, list):
+                for s in ss:
+                    if isinstance(s, dict) and _unicast(s.get("mac")):
+                        raw[s["mac"]].append(i)
+            if (not p or not isinstance(ss, list) or len(names[p[0]]) != 1 or len(bssids[p[1]]) != 1):
+                bad.add(i)
+                continue
+            if not ss:
+                # No station metrics to bind to a generation: raw [] plus a
+                # fresh empty kernel result suffices, even at cold start. A
+                # missing query, still-active peer or netdev rollover is not 0.
+                previous = before.get(p)
+                if (p not in after or after[p][3]
+                        or (previous is not None and (previous[1][0], previous[1][2]) != (after[p][0], after[p][2]))):
+                    bad.add(i)
+                continue
+            if (p not in before or p not in after
+                    or before[p] != (static_networks.get((p[0], p[1])), after[p])):
+                bad.add(i)
+                continue
+            _, net, _, records = after[p]
+            if len(ss) != len(records):
+                bad.add(i)
+                continue
+            seen = set()
+            for s in ss:
+                link = s.get("mac") if isinstance(s, dict) else None
+                if not _unicast(link) or link in seen or link not in records:
+                    bad.add(i)
+                    continue
+                seen.add(link)
+                role, key, gen, ticket = records[link]
+                if role not in (1, 2) or not gen or key in bssids or link in bssids:
+                    bad.add(i)
+                    continue
+                group = (p[2], v.get("id"), net, static_networks.get((p[0], p[1])))
+                row = (i, s, link, key, role, group, ticket)
+                rows.setdefault(i, []).append(row)
+                keys[key].append(row)
+                if ticket:
+                    tickets[ticket].append(row)
+        # Even an unstable VAP can contradict another VAP's positive claim.
+        # Use before/after facts separately to veto conflicting owners/groups;
+        # never use an unstable VAP to positively establish a client identity.
+        for census in ({p: val[1] for p, val in before.items()}, after):
+            claims, owners = defaultdict(set), defaultdict(set)
+            for i, v in enumerate(vaps):
+                p = _port(v)
+                if p not in census:
+                    continue
+                _, net, _, records = census[p]
+                realm = (p[2], v.get("id"), net, static_networks.get((p[0], p[1])))
+                for role, key, gen, ticket in records.values():
+                    if role:
+                        claims[key].add((ticket, realm))
+                        if ticket:
+                            owners[ticket].add(key)
+            for key, known in claims.items():
+                if len(known) > 1:
+                    bad.update(r[0] for r in keys.get(key, ()))
+            for known in owners.values():
+                if len(known) > 1:
+                    for key in known:
+                        bad.update(r[0] for r in keys.get(key, ()))
+        # Optional LuCI-only count of physical associations, never UCG client
+        # identities. Two identical BML2 port reads bracket the iwinfo rows;
+        # role 0 is still a driver-confirmed SST_ASSOC entry on this exact AP.
+        # Cross-VAP owner uncertainty is immaterial to anonymous link counts.
+        if counts is not None:
+            verified = {}
+            for i, v in enumerate(vaps):
+                p, ss = _port(v), v.get("sta_table")
+                if p not in ports or p not in after or not isinstance(ss, list):
+                    continue
+                previous = before.get(p)
+                if previous is None or previous[1] != after[p]:
+                    if previous is not None or ss or after[p][3]:
+                        continue
+                observed = [s.get("mac") if isinstance(s, dict) else None for s in ss]
+                if (all(_unicast(mac) and mac not in bssids for mac in observed)
+                        and len(set(observed)) == len(ss) and set(observed) == set(after[p][3])):
+                    verified[i] = (p[0], after[p][1], len(ss))
+            # A reused address need not suppress two independently observed
+            # physical counts in distinct bridge/PVID domains. Same-domain
+            # overlap or an unverified port remains ambiguous on both sides.
+            ambiguous = set()
+            for indexes in raw.values():
+                if len(indexes) > 1:
+                    domains = {verified[j][1] for j in indexes if j in verified}
+                    if (None in domains or len(domains) != len(indexes)
+                            or any(vid is not None and (br, None) in domains for br, vid in domains)):
+                        ambiguous.update(indexes)
+            for i, (iface, _, n) in verified.items():
+                if i not in ambiguous:
+                    counts[iface] = n
+        for idx in raw.values():
+            if len(idx) != 1:
+                bad.update(idx)
+        for claims in tickets.values():
+            if len({r[3] for r in claims}) != 1:
+                bad.update(r[0] for r in claims)
+        for key, group in keys.items():
+            idx = {r[0] for r in group}
+            observed = set(raw.get(key, ()))
+            # A raw owner with no matching driver evidence is not an alias.
+            if (observed != {r[0] for r in group if r[2] == key} or len(idx) != len(group)
+                    or (len(group) > 1 and (any(r[4] != 2 or not r[5][2] or not r[5][3] for r in group)
+                        or len({r[6] for r in group}) != 1
+                        or len({r[5] for r in group}) != 1
+                        or len({vaps[r[0]]["radio"] for r in group}) != len(group)))):
+                bad.update(idx | observed)
+        models, clients = defaultdict(set), defaultdict(set)
+        for i, v in enumerate(vaps):
+            if i in bad:
+                partial.add(v["radio"])
+                v.pop("sta_table", None)
+                v.pop("num_sta", None)
+                continue
+            for _, s, link, key, role, _, _ in rows.get(i, ()):
+                s["mac"] = key
+                clients[v["radio"]].add(key)
+                if s.get("device_name"):
+                    models[key].add(s["device_name"])
+                if role == 2 and link != key:
+                    # getHostHints() is keyed by link MAC only, not by the
+                    # association generation, bridge, or effective VLAN.
+                    for field in ("ip", "ipv6", "hostname"):
+                        s.pop(field, None)
+        if counts is not None:
+            # Keep only the driver-verified physical links per VAP. These
+            # counts do not identify or merge clients and remain valid when
+            # an ambiguous identity forces the station rows to be omitted.
+            for v in vaps:
+                if v.get("name") in counts:
+                    v["num_sta"] = counts[v["name"]]
+        for t in ("radio_table", "radio_table_stats"):
+            for r in report.get(t, ()):
+                if r["radio"] in partial:
+                    r.pop("num_sta", None)
+                elif "num_sta" in r:
+                    r["num_sta"] = len(clients[r["radio"]])
+        if partial:
+            report.pop("num_sta", None)
+        elif "num_sta" in report:
+            report["num_sta"] = len(set().union(*clients.values()))
+        for key, group in keys.items():
+            names = models.get(key)
+            if not names:
+                continue
+            name = next(iter(names)) if len(names) == 1 else None
+            for i, station, *_ in group:
+                if i not in bad:
+                    if name is None:
+                        station.pop("device_name", None)
+                    else:
+                        station["device_name"] = name
+        if "fingerprints" in report:
+            report["fingerprints"]["hosts"] = [
+                {"mac": key, "custom": {"device_name": next(iter(ms)), "product_model": next(iter(ms))}}
+                for key, ms in sorted(models.items()) if len(ms) == 1]
+            if not report["fingerprints"]["hosts"]:
+                report.pop("fingerprints")
+        return report

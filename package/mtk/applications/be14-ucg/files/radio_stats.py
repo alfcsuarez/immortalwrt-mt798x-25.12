@@ -4,6 +4,11 @@ from array import array
 from collections import Counter
 from contextlib import ExitStack
 import fcntl
+import hashlib
+import json
+import os
+import stat
+import time
 import re
 import socket
 import struct
@@ -61,6 +66,7 @@ def channel_sample(ifname, frequency):
 class RadioSurveys:
     def __init__(self):
         self.previous = {}
+        self.retry_oid_at = {}
 
     def sample(self, band, row):
         ifname, freq = row.get("ifname"), row.get("frequency")
@@ -187,6 +193,191 @@ def map_utilization(sock, ap):
         return round(100 * data[6] / 255)
 
 
+def station_sightings(vaps):
+    return Counter((vap["radio"], sta["mac"]) for vap in vaps for sta in vap.get("sta_table", []))
+
+
+def _address_sightings(vaps):
+    # The WEXT result echoes a MAC, not a verified link ID. Keep ambiguous
+    # samples out of every VAP, including when the duplicate is on another band.
+    return Counter(sta["mac"] for vap in vaps for sta in vap.get("sta_table", []))
+
+
+def associated_tx_retries(vaps):
+    """Sum the current associations only when every station has a valid driver sample."""
+    sightings = _address_sightings(vaps)
+    totals = {}
+    if not sightings:
+        return totals
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for vap in vaps:
+                stations = vap.get("sta_table")
+                if not stations:
+                    continue
+                total = 0
+                for sta in stations:
+                    if sightings[sta["mac"]] != 1:
+                        break
+                    count = station_counters(sock, vap["name"], sta["mac"]).get("tx_retries")
+                    if count is None:
+                        break
+                    total += count
+                else:
+                    totals[vap["name"]] = total
+    except OSError:
+        pass
+    return totals
+
+
+_LUCI_RETRY_CACHE = "/var/run/luci-unifi-retries.json"
+_CACHE_LIMIT = 256 * 1024
+
+
+def retry_associations(vaps, before, aps):
+    """Private telemetry keys from the existing pre-census; no extra driver calls.
+
+    A normal link generation cannot reappear in the same driver instance.
+    The regular finish() check still discards a row that changed during a poll.
+    Never infer continuity from only a MAC, association uptime, or an MLD.
+    """
+    keys = {}
+    networks = {(a["name"], a.get("bssid")): a.get("identity_network") for a in aps}
+    # A changing/unknown cohort must not lend an older sample to a new MLO
+    # link. A member token includes the physical endpoint, not just the MLD.
+    cohorts = {}
+    complete = True
+    ordinary_churn = {}
+    for v in vaps:
+        port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
+        stations, prior = v.get("sta_table"), before.get(port)
+        if not isinstance(stations, list):
+            complete = False
+            continue
+        if not prior:
+            # Even an empty iwinfo list cannot prove that this VAP was included
+            # in the driver census. Do not reuse an MLO retry cohort when one
+            # active link may have been omitted from the snapshot.
+            complete = False
+        if prior:
+            net, (idx, scope, cookie, records) = prior
+            observed = {s["mac"] for s in stations}
+            if len(observed) != len(stations) or observed - records.keys():
+                complete = False
+            elif removed := records.keys() - observed:
+                # A pure departure on a fully ordinary BSS cannot add a new MLO
+                # member. Keep the old fence for mixed, unclassified or unstable
+                # ports; the target must have a different SSID and disjoint MACs.
+                if (idx and cookie and all(role == 1 and owner == link and gen and not ticket
+                                           for link, (role, owner, gen, ticket) in records.items())):
+                    ordinary_churn[port] = (cookie, set(records))
+                else:
+                    complete = False
+            for link, (role, owner, gen, ticket) in records.items():
+                if role == 2:
+                    endpoint = [port, v.get("id"), net, idx, scope, cookie, link, gen, ticket]
+                    cohorts.setdefault(owner, []).append(endpoint)
+    for v in vaps:
+        port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
+        if port not in before:
+            continue
+        network, (idx, scope, cookie, records) = before[port]
+        if network != networks.get(port[:2]) or not idx or not cookie:
+            continue
+        for s in v.get("sta_table", ()):
+            mac = s["mac"]
+            role, owner, generation, ticket = records.get(mac, (0, None, 0, 0))
+            if role == 1 and owner == mac and generation and not ticket:
+                form = [port, v.get("id"), network, idx, scope, cookie, mac, generation]
+                keys[port[0], mac] = hashlib.sha256(json.dumps(form, separators=(",", ":")).encode()).hexdigest()
+            elif role == 2 and owner and generation and ticket and network and scope and complete:
+                members = cohorts[owner]
+                if ordinary_churn:
+                    addresses = {owner} | {r[6] for r in members}
+                    if any(p[2] == port[2] or old_cookie != cookie or not addresses.isdisjoint(peers)
+                           for p, (old_cookie, peers) in ordinary_churn.items()):
+                        continue
+                if (len(members) > 3 or len({r[0][3] for r in members}) != len(members) or
+                        any(r[0][2] != port[2] or r[1] != v.get("id") or r[2] != network or
+                            r[4] != scope or r[5] != cookie or r[8] != ticket or not r[3] or not r[7]
+                            or networks.get(r[0][:2]) != network for r in members)):
+                    continue
+                members = sorted(members, key=lambda r: (r[0], r[6]))
+                form = [port, mac, owner, members]
+                keys[port[0], mac] = "mlo:" + hashlib.sha256(json.dumps(form, separators=(",", ":")).encode()).hexdigest()
+    return keys
+
+
+def retry_sample(row, name, mac, uptime, now, floor, key=None, oid_at=0, fresh=False):
+    """A table lives <60s. A later OID can supersede it, never extend its TTL."""
+    if not isinstance(row, dict) or type(row.get("time")) not in (int, float):
+        return
+    when = row["time"]
+    if not now - 60 < when <= now:
+        return
+    age = now - when
+    members, values = row.get("members"), row.get("stations")
+    if not isinstance(members, dict) or members.get(mac) != name or not isinstance(values, dict):
+        return
+    marks = row.get("associations")
+    stamp = marks.get(mac) if isinstance(marks, dict) else None
+    same = key is not None and stamp == key
+    if key is not None and stamp is not None and not same:
+        return
+    # LuCI seals each table/link only after the originating strict post-census.
+    if isinstance(stamp, str) and stamp.startswith("mlo:"):
+        verified = row.get("mlo_verified")
+        same = same and isinstance(verified, dict) and verified.get(mac) is True
+        if not same and not fresh and (not floor or when < floor):
+            return
+    if floor is not None and when < floor and not same:
+        return
+    if not fresh and (uptime <= age if type(uptime) is int else not same):
+        return
+    value = values.get(mac)
+    overrides = row.get("oid")
+    if same and overrides is not None and not isinstance(overrides, dict):
+        return
+    if same and isinstance(overrides, dict) and mac in overrides:
+        override = overrides[mac]
+        if (not isinstance(override, list) or len(override) != 2 or type(override[0]) not in (int, float)
+                or not when <= override[0] <= now):
+            return
+        when, value = override
+    if when >= oid_at and type(value) is int and value >= 0:
+        return value
+
+
+def _fill_cached_retries(pending, oid_at, cache_path=None, min_time=0, associations=None):
+    """Reuse optional LuCI samples without starting iwpriv, reading kmsg or waiting on writers."""
+    try:
+        fd = os.open(cache_path or _LUCI_RETRY_CACHE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as src:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                    info.st_mode & 0o077 or info.st_size > _CACHE_LIMIT):
+                return
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            buf = src.read(_CACHE_LIMIT + 1)
+        if len(buf) > _CACHE_LIMIT:
+            return
+        cache = json.loads(buf)
+    except (OSError, ValueError, RecursionError):
+        return
+    if not isinstance(cache, dict):
+        return
+    now = time.monotonic()
+    for band, ifname, sta in pending:
+        row = cache.get(band)
+        mac = sta["mac"]
+        key = (ifname, mac)
+        value = retry_sample(row, ifname, mac, sta.get("uptime"), now, min_time,
+                             (associations or {}).get(key), oid_at.get(key, 0))
+        # The direct TR-181 field is UINT; do not switch its range on fallback.
+        if value is not None and value <= 0xffffffff:
+            sta["tx_retries"] = value
+
+
 def add_radio_measurements(report, snapshot, surveys):
     rows = snapshot["radios"]
     countries = {row.get("country") for row in rows.values() if row.get("up")}
@@ -222,12 +413,15 @@ def add_radio_measurements(report, snapshot, surveys):
                 vap.update(sample)
                 if row.get("frequency"):
                     vap["freq"] = row["frequency"]
-        # The WEXT station lookup is keyed by MAC within an adapter. During a
-        # roam two BSSes can list the client in the same snapshot.
-        sightings = Counter((v["radio"], s["mac"]) for v in report["vap_table"] for s in v.get("sta_table", []))
+        sightings = _address_sightings(report["vap_table"])
+        pending = []
         for vap in report["vap_table"]:
             if sock is not None:
                 for key, value in bss_counters(sock, vap["name"]).items():
+                    # LuCI and UCG share the net_device drop series. A private
+                    # BSS MIB can omit kernel-side drops; do not splice it in.
+                    if key in ("rx_dropped", "tx_dropped"):
+                        continue
                     # Keep the net_device traffic series continuous across upgrades.
                     if key in _PACKET_TYPES or key not in vap:
                         vap[key] = value
@@ -236,7 +430,21 @@ def add_radio_measurements(report, snapshot, surveys):
             for sta in stations:
                 if sta["mac"] in idle:
                     sta["idletime"] = idle[sta["mac"]]
-                if sock is not None and sightings[vap["radio"], sta["mac"]] == 1:
-                    sta.update(station_counters(sock, vap["name"], sta["mac"]))
+                if sightings[sta["mac"]] == 1:
+                    key = (vap["name"], sta["mac"])
+                    counters = station_counters(sock, *key) if sock is not None else {}
+                    sta.update(counters)
+                    if "tx_retries" in counters:
+                        surveys.retry_oid_at[key] = time.monotonic()
+                    elif "tx_retries" not in sta:
+                        pending.append((vap["radio"], vap["name"], sta))
                 if sta.get("tx_nss"):
                     sta["nss"] = sta["tx_nss"]
+        # Association snapshots can briefly omit a still-connected link. Retain
+        # its newer OID fence until every older fallback sample has expired.
+        cutoff = time.monotonic() - 60
+        surveys.retry_oid_at = {key: value for key, value in surveys.retry_oid_at.items() if value > cutoff}
+        if pending:
+            associations = retry_associations(report["vap_table"], snapshot.get("_be14_before", {}), snapshot.get("aps", ()))
+            _fill_cached_retries(pending, surveys.retry_oid_at, min_time=snapshot.get("_be14_retry_after", 0),
+                                 associations=associations)

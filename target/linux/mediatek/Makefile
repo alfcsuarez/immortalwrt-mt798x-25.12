@@ -14,4 +14,8 @@ include $(INCLUDE_DIR)/target.mk
 DEFAULT_PACKAGES += \
 	kmod-leds-gpio kmod-gpio-button-hotplug autocore
 
+ifeq ($(TARGET_BUILD):$(CONFIG_TARGET_BPI_R4_SD_RECOVERY),1:y)
+  include $(PLATFORM_DIR)/image/bpi-r4-sd-recovery.mk
+endif
+
 $(eval $(call BuildTarget))

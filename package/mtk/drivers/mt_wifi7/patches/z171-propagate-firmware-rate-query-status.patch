@@ -1,0 +1,44 @@
+Subject: [PATCH] mt_wifi7: propagate station rate query failures
+
+Keep the unknown-rate marker if firmware or a software WCID supplies no sample.
+---
+--- a/mt_wifi/chip/mcu/mt_cmd.c
++++ b/mt_wifi/chip/mcu/mt_cmd.c
+@@ -7021,7 +7021,7 @@
+ 			UniCmdStateGetLastTxRate(pAd, ucBand, (UINT32 *)prTxStatResult);
+ 			ucField = ucField & (~GET_TX_STAT_LAST_TX_RATE);
+ 		} else if (ucField & GET_TX_STAT_ENTRY_TX_RATE) {
+-			UniCmdPerStaGetTxRate(pAd, &u2Wcid, 1, 0, (UINT32 *)prTxStatResult);
++			ret = UniCmdPerStaGetTxRate(pAd, &u2Wcid, 1, 0, (UINT32 *)prTxStatResult);
+ 			ucField = ucField & (~GET_TX_STAT_ENTRY_TX_RATE);
+ 		} else if (ucField & GET_TX_STAT_ENTRY_TX_CNT) {
+ 			UniCmdPerStaGetTxCnt(pAd, &u2Wcid, 1, 0, (UINT32 *)prTxStatResult);
+--- a/mt_wifi/hw_ctrl/phy/phystate/phystate.c
++++ b/mt_wifi/hw_ctrl/phy/phystate/phystate.c
+@@ -383,7 +383,7 @@
+ {
+ 	INT32 ret = 0;
+ #ifdef WIFI_UNIFIED_COMMAND
+-	UniCmdPerStaGetRxRate(
++	ret = UniCmdPerStaGetRxRate(
+ 		pAd, UNI_CMD_PER_STA_CONTENTION_RX_PHYRATE, ucBandIdx,
+ 		u2Wcid, prRxRateInfo);
+ #else
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7614,6 +7614,7 @@
+ 
+ #ifdef RACTRL_FW_OFFLOAD_SUPPORT
+ 	os_zero_mem(&rTxStatResult, sizeof(EXT_EVENT_TX_STATISTIC_RESULT_T));
++	rTxStatResult.rEntryTxRate.MODE = MODE_RATE_UNKNOWN_FIX;
+ 	if (MtCmdGetTxStatistic(pAd, GET_TX_STAT_ENTRY_TX_RATE, 0, pEntry->wcid,
+ 				&rTxStatResult) != NDIS_STATUS_SUCCESS)
+ 		return lastTxRate.word;
+@@ -7675,6 +7676,7 @@
+ 
+ #ifdef RACTRL_FW_OFFLOAD_SUPPORT
+ 	os_zero_mem(&rRxStatResult, sizeof(EXT_EVENT_PHY_STATE_RX_RATE));
++	rRxStatResult.u1RxMode = MODE_RATE_UNKNOWN_FIX;
+ 	if (MtCmdPhyGetRxRate(pAd, CMD_PHY_STATE_CONTENTION_RX_PHYRATE, ucBand,
+ 			      pEntry->wcid, (UINT32 *)&rRxStatResult) != NDIS_STATUS_SUCCESS)
+ 		return lastRxRate.word;
