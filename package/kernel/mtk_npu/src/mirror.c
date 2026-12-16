@@ -1,0 +1,824 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Opt-in TOPS header classifier. No PCE, forwarding or DMA changes. */
+#include <linux/capability.h>
+#include <linux/compat.h>
+#include <linux/ktime.h>
+#include <linux/in.h>
+#include <linux/if_ether.h>
+#include <linux/math64.h>
+#include <linux/seq_file.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include "npu/internal.h"
+#include "npu/mbox.h"
+#include "npu/tdma.h"
+#include <linux/workqueue.h>
+#include "npu/mcu.h"
+#include "npu/mirror.h"
+#include "npu/procfs.h"
+#include "npu/mirror-abi.h"
+
+#define MIRROR_PAGE 0xd000U
+#define MIRROR_OFFSET (CLUST_L2SRAM_COM + MIRROR_PAGE)
+#define MIRROR_COOKIE 0x52345031U
+#define ACCOUNT_TAG 0x36434341U
+#define FLOW_TAG 0x35464c57U
+#define MIRROR_MAGIC 0x52344d31U
+
+static DEFINE_MUTEX(mirror_lock);
+static struct proc_dir_entry *endpoint;
+static struct proc_dir_entry *load_endpoint;
+static bool running, fault, negotiated;
+static u64 next_ns;
+static u32 sequence;
+static struct mailbox_dev mirror_core = MBOX_SEND_OFFLOAD_DEV(0, NET);
+
+/* CX0 CCOUNT advances at the offload clock. Keep a rolling window
+ * independent of proc reader frequency and longer than a slow sample gap.
+ * Slots are dated, so stopping the sampler needs no timer or cleanup work.
+ */
+#define SLOT_NS (NSEC_PER_SEC / 4)
+#define LOAD_SLOTS 24
+struct cycle_slot {
+	u64 slot;
+	u64 cycles;
+};
+
+struct mirror_load {
+	u64 cycles;
+	u64 busy_ns;
+	u64 window_ns;
+	u32 milli;
+};
+
+static struct cycle_slot slots[LOAD_SLOTS];
+static u64 started_ns;
+static u32 clock_hz;
+
+static void record_cycles(u32 elapsed)
+{
+	u64 slot = div_u64(ktime_get_ns(), SLOT_NS);
+	struct cycle_slot *s = &slots[slot % LOAD_SLOTS];
+
+	if (s->slot != slot) {
+		s->slot = slot;
+		s->cycles = 0;
+	}
+	s->cycles += elapsed;
+}
+
+static struct mirror_load recent_load(void)
+{
+	struct mirror_load load = {};
+	u64 now = ktime_get_ns(), slot = div_u64(now, SLOT_NS);
+	u64 first = slot >= LOAD_SLOTS ? slot - LOAD_SLOTS + 1 : 0;
+	u64 start = max_t(u64, started_ns, first * SLOT_NS);
+	unsigned int i;
+
+	lockdep_assert_held(&mirror_lock);
+	if (!running || fault || now <= start)
+		return load;
+	load.window_ns = now - start;
+	for (i = 0; i < LOAD_SLOTS; i++)
+		if (slots[i].slot >= first && slots[i].slot <= slot)
+			load.cycles += slots[i].cycles;
+
+	if (load.cycles && clock_hz) {
+		load.busy_ns = mul_u64_u32_div(load.cycles, NSEC_PER_SEC, clock_hz);
+		load.milli = clamp_t(u64, div64_u64(load.busy_ns * 100000,
+						    load.window_ns), 1, 100000);
+	}
+	return load;
+}
+
+int mtk_npu_mirror_milli(void)
+{
+	struct mirror_load load;
+	int milli;
+
+	mutex_lock(&mirror_lock);
+	load = recent_load();
+	/* An unclocked batch is missing data until it ages out. Stock
+	 * firmware has no batches and continues to use raw TRM alone.
+	 */
+	milli = load.cycles && !clock_hz ? -ENODATA : (int)load.milli;
+	mutex_unlock(&mirror_lock);
+	return milli;
+}
+
+static int load_show(struct seq_file *s, void *unused)
+{
+	struct mirror_load load;
+	u32 hz;
+
+	mutex_lock(&mirror_lock);
+	load = recent_load();
+	hz = clock_hz;
+	mutex_unlock(&mirror_lock);
+	if (!hz || !load.window_ns)
+		return -ENODATA;
+	seq_printf(s, "clock_hz=%u cycles=%llu busy_ns=%llu window_ns=%llu core0_milli=%u\n",
+		   hz, load.cycles, load.busy_ns, load.window_ns, load.milli);
+	return 0;
+}
+
+static bool available(void);
+
+/* Separate RX-task image only. Opening starts one bounded observation.
+ * Releasing the fd, including on SIGKILL, revokes the generation. Never
+ * write descriptors or any DMA registers, even on a timeout or reset. */
+#define RX_CONTROL (CLUST_L2SRAM_COM + 0xf000)
+#define RX_LINE 128
+#define RX_LIMIT 512
+static struct proc_dir_entry *rx_endpoint, *rx_progress_endpoint;
+static struct file *rx_owner;
+static u64 rx_start;
+static u32 rx_generation, rx_active_generation;
+
+/* HNAT pins this optional symbol for the lifetime of a probe window.
+ * Registration checks the exact open file. The bind path only checks
+ * the generation, without sleeping or accessing the device. */
+u32 mtk_npu_mirror_rx_generation(struct file *file)
+{
+	u32 generation = 0;
+
+	if (!file)
+		return smp_load_acquire(&rx_active_generation);
+	mutex_lock(&mirror_lock);
+	if (file == rx_owner && available() && mtk_npu_fw_rx_capable() &&
+	    ktime_get_ns() - rx_start < NSEC_PER_SEC &&
+	    readl(npu.base + RX_CONTROL) == rx_generation)
+		generation = rx_generation;
+	mutex_unlock(&mirror_lock);
+	return generation;
+}
+EXPORT_SYMBOL_GPL(mtk_npu_mirror_rx_generation);
+static void rx_timeout(struct work_struct *work);
+static DECLARE_DELAYED_WORK(rx_watchdog, rx_timeout);
+
+/* Immutable while the RX observer is installed. This controls only the
+ * private header sample, never the forwarding or the original DMA ring. */
+static unsigned int rx_sample_shift;
+module_param(rx_sample_shift, uint, 0444);
+MODULE_PARM_DESC(rx_sample_shift, "TDMA sample one in 2^n completions per ring (0..8)");
+
+struct rx_sample {
+	u32 generation, frames, bytes, qdma, wdma, ipv4, ipv6, arp, vlan;
+	u32 rejected, attempts, cycles, end;
+	u32 from_wdma, to_wdma, both, wifi_bytes, wifi_ipv4, wifi_ipv6, wifi_arp, wifi_vlan;
+	u32 peak_pending, partial;
+	u32 head, seen, candidates, shift;
+};
+
+/* Reuse the two mandatory layout checks. Index movement is evidence of
+ * queue activity, never a packet count (wraps and non-Wi-Fi are possible).
+ * Publish only the latest successfully sealed window. No MMIO on reads. */
+static struct mtk_tdma_rx_cursor rx_begin, rx_finish;
+static struct rx_sample rx_sealed[TDMA_RING_NUM];
+static u64 rx_end_ns;
+
+static int rx_progress_show(struct seq_file *s, void *unused)
+{
+	unsigned int i;
+	u64 age;
+	int ret = -ENODATA;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	mutex_lock(&mirror_lock);
+	age = ktime_get_ns() - rx_end_ns;
+	if (!rx_end_ns || !running || fault || age > 5 * NSEC_PER_SEC)
+		goto out;
+	seq_puts(s, "# tdma-progress-v1 generation age_ms ring crx_start crx_end drx_start drx_end attempts frames wdma\n");
+	for (i = 0; i < TDMA_RING_NUM; i++)
+		seq_printf(s, "%u %u %u %u %u %u %u %u %u %u\n",
+			   rx_generation, (u32)div_u64(age, NSEC_PER_MSEC), i,
+			   rx_begin.crx[i], rx_finish.crx[i],
+			   rx_begin.drx[i], rx_finish.drx[i],
+			   rx_sealed[i].attempts, rx_sealed[i].frames, rx_sealed[i].wdma);
+	ret = 0;
+out:
+	mutex_unlock(&mirror_lock);
+	return ret;
+}
+
+static void rx_stop(void)
+{
+	lockdep_assert_held(&mirror_lock);
+	if (!rx_owner)
+		return;
+	smp_store_release(&rx_active_generation, 0);
+	writel(0, npu.base + RX_CONTROL);
+	readl(npu.base + RX_CONTROL);
+	rx_owner = NULL;
+	cancel_delayed_work(&rx_watchdog);
+}
+
+/* Never wait for the watchdog while holding mirror_lock. A stale
+ * invocation cannot disarm a newly opened window. */
+static void rx_timeout(struct work_struct *work)
+{
+	mutex_lock(&mirror_lock);
+	if (rx_owner) {
+		u64 age = ktime_get_ns() - rx_start;
+
+		if (age >= 5 * NSEC_PER_SEC)
+			rx_stop();
+		else
+			mod_delayed_work(system_wq, &rx_watchdog,
+					 nsecs_to_jiffies(5 * NSEC_PER_SEC - age) + 1);
+	}
+	mutex_unlock(&mirror_lock);
+}
+
+static int rx_release(struct inode *inode, struct file *file)
+{
+	mutex_lock(&mirror_lock);
+	if (rx_owner == file)
+		rx_stop();
+	mutex_unlock(&mirror_lock);
+	return single_release(inode, file);
+}
+
+static int rx_show(struct seq_file *s, void *unused)
+{
+	struct rx_sample row[TDMA_RING_NUM] = {};
+	unsigned int i;
+	int ret = -ENODATA;
+
+	mutex_lock(&mirror_lock);
+	if (!rx_owner || s->file != rx_owner)
+		goto out;
+	rx_stop();
+	if (!available() || !mtk_npu_fw_rx_capable() || !mtk_npu_tdma_rx_layout(&rx_finish) ||
+	    ktime_get_ns() - rx_start > 5 * NSEC_PER_SEC)
+		goto out;
+	/* A writer can still be finishing the last cache line. Fail closed
+	 * on an unstable snapshot. Never spin waiting on firmware. */
+	for (i = 0; i < ARRAY_SIZE(row); ++i) {
+		void __iomem *line = npu.base + RX_CONTROL + (i + 1) * RX_LINE;
+		struct rx_sample *r = row + i, again;
+
+		memcpy_fromio(r, line, sizeof(*r));
+		memcpy_fromio(&again, line, sizeof(again));
+		if (memcmp(r, &again, sizeof(again)))
+			goto out;
+		if (r->generation != rx_generation) {
+			memset(r, 0, sizeof(*r));
+			continue;
+		}
+		if (r->end != ~rx_generation || !r->attempts || r->attempts > RX_LIMIT ||
+		    r->shift != rx_sample_shift || r->candidates > r->attempts ||
+		    r->rejected > r->attempts - r->candidates ||
+		    r->frames != DIV_ROUND_UP(r->candidates, 1U << r->shift) ||
+		    r->peak_pending >= 52 || (r->frames && !r->peak_pending) ||
+		    r->partial < r->rejected || r->partial > r->attempts ||
+		    r->qdma > r->frames || r->wdma > r->frames || r->vlan > r->frames ||
+		    (u64)r->ipv4 + r->ipv6 + r->arp > r->frames ||
+		    r->bytes < 16 * r->frames || r->bytes > 1600 * r->frames ||
+		    r->from_wdma > r->wdma || r->to_wdma > r->wdma ||
+		    r->both > min(r->from_wdma, r->to_wdma) ||
+		    r->from_wdma + r->to_wdma != r->both + r->wdma ||
+		    r->wifi_bytes < 16 * r->wdma || r->wifi_bytes > 1600 * r->wdma ||
+		    r->wifi_bytes + 16 * (r->frames - r->wdma) > r->bytes ||
+		    r->bytes > r->wifi_bytes + 1600 * (r->frames - r->wdma) ||
+		    r->wifi_ipv4 > r->ipv4 || r->wifi_ipv6 > r->ipv6 ||
+		    r->wifi_arp > r->arp || r->wifi_vlan > min(r->vlan, r->wdma) ||
+		    r->vlan - r->wifi_vlan > r->frames - r->wdma ||
+		    r->wifi_ipv4 + r->wifi_ipv6 + r->wifi_arp > r->wdma ||
+		    r->ipv4 + r->ipv6 + r->arp - r->wifi_ipv4 - r->wifi_ipv6 -
+		    r->wifi_arp > r->frames - r->wdma)
+			goto out;
+	}
+	memcpy(rx_sealed, row, sizeof(row));
+	rx_end_ns = ktime_get_ns();
+	seq_printf(s, "# tdma-rx-v%u ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles "
+		    "from_wdma to_wdma both wifi_bytes wifi_ipv4 wifi_ipv6 wifi_arp wifi_vlan peak_pending partial%s\n",
+		   rx_sample_shift ? 4 : 3, rx_sample_shift ? " candidates stride" : "");
+	for (i = 0; i < ARRAY_SIZE(row); ++i) {
+		struct rx_sample *r = row + i;
+
+		seq_printf(s, "%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+			   i, r->attempts, r->frames, r->bytes, r->qdma, r->wdma,
+			   r->ipv4, r->ipv6, r->arp, r->vlan, r->rejected, r->cycles,
+			   r->from_wdma, r->to_wdma, r->both, r->wifi_bytes,
+			   r->wifi_ipv4, r->wifi_ipv6, r->wifi_arp, r->wifi_vlan,
+			   r->peak_pending, r->partial);
+		if (rx_sample_shift)
+			seq_printf(s, " %u %u", r->candidates, 1U << rx_sample_shift);
+		seq_putc(s, '\n');
+	}
+	ret = 0;
+out:
+	mutex_unlock(&mirror_lock);
+	return ret;
+}
+
+static int rx_open(struct inode *inode, struct file *file)
+{
+	struct mtk_tdma_rx_cursor cursor;
+	int ret;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	ret = single_open(file, rx_show, NULL);
+	if (ret)
+		return ret;
+	mutex_lock(&mirror_lock);
+	if (!available() || !mtk_npu_fw_rx_capable() || !clock_hz ||
+	    npu.size < RX_CONTROL + 4096 || !mtk_npu_tdma_rx_layout(&cursor)) {
+		ret = -EOPNOTSUPP;
+	} else if (rx_owner || ktime_get_ns() - rx_start < NSEC_PER_SEC) {
+		ret = -EBUSY;
+	} else if (rx_sample_shift > 8) {
+		ret = -EINVAL;
+	} else if (rx_generation >= U32_MAX - 1) {
+		ret = -EOVERFLOW;
+	} else {
+		rx_end_ns = 0;
+		rx_begin = cursor;
+		rx_start = ktime_get_ns();
+		rx_owner = file;
+		writel(rx_sample_shift, npu.base + RX_CONTROL + 4);
+		wmb();
+		writel(++rx_generation, npu.base + RX_CONTROL);
+		mod_delayed_work(system_wq, &rx_watchdog, 5 * HZ);
+		if (readl(npu.base + RX_CONTROL) != rx_generation) {
+			rx_stop();
+			ret = -EIO;
+		} else {
+			smp_store_release(&rx_active_generation, rx_generation);
+		}
+	}
+	mutex_unlock(&mirror_lock);
+	if (ret)
+		single_release(inode, file);
+	return ret;
+}
+
+static const struct proc_ops rx_ops = {
+	.proc_open = rx_open,
+	.proc_read = seq_read,
+	.proc_release = rx_release,
+};
+
+/* Only firmware explicitly reserving this page and command may opt in.
+ * A timeout quarantines the page until a full firmware reload.
+ */
+void mtk_npu_mirror_online(bool reload, unsigned long hz)
+{
+	mutex_lock(&mirror_lock);
+	/* Only a successful boot self-test can lift quarantine. */
+	if (reload)
+		negotiated = false;
+	memset(slots, 0, sizeof(slots));
+	started_ns = ktime_get_ns();
+	clock_hz = mtk_npu_fw_mirror_capable() && hz <= U32_MAX ? hz : 0;
+	running = true;
+	mutex_unlock(&mirror_lock);
+}
+
+void mtk_npu_mirror_offline(void)
+{
+	mutex_lock(&mirror_lock);
+	rx_stop();
+	rx_end_ns = 0;
+	running = false;
+	negotiated = false;
+	mutex_unlock(&mirror_lock);
+}
+
+static bool available(void)
+{
+	return running && !fault && mtk_npu_is_ready() && mtk_npu_mcu_alive() &&
+	       mtk_npu_fw_mirror_capable() && npu.size >= MIRROR_OFFSET + 4096;
+}
+
+static int mirror_open(struct inode *inode, struct file *file)
+{
+	bool ready;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	mutex_lock(&mirror_lock);
+	ready = available();
+	mutex_unlock(&mirror_lock);
+	return ready ? nonseekable_open(inode, file) : -EOPNOTSUPP;
+}
+
+static void reply(void *priv, struct mailbox_msg *msg)
+{
+	*(struct mailbox_msg *)priv = *msg;
+}
+
+/* Never write a frame before checking both the loaded page and live CX0.
+ * A count-zero probe only uses mailbox registers, even on an ABI mismatch.
+ */
+static int negotiate(void)
+{
+	struct mailbox_msg ack = {};
+	struct mailbox_msg req = {
+		.msg1 = MIRROR_MAGIC, .msg3 = ++sequence, .msg4 = MIRROR_COOKIE,
+	};
+	int ret;
+
+	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
+	if (ret)
+		return ret;
+	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 || ack.msg3 != sequence ||
+	    ack.msg4 != (0x00060000U | MIRROR_PAGE))
+		return -EPROTO;
+	negotiated = true;
+	return 0;
+}
+
+static int exchange(const void *frames, u32 count, u32 *result, bool flow,
+		    struct dpdk_totals *totals)
+{
+	struct mailbox_msg ack = {};
+	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = count };
+	const u8 *bytes = frames;
+	u32 size = (flow || totals) ? sizeof_field(struct dpdk_flow_batch, rule) +
+			  count * (totals ? sizeof(struct dpdk_delta) : sizeof(struct dpdk_tuple)) :
+			  count * sizeof(struct dpdk_header);
+	u32 check, elapsed;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&mirror_lock);
+	if (readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
+		return -EPROTO;
+	if (!negotiated) {
+		ret = negotiate();
+		if (ret)
+			return ret;
+		if (readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
+			return -EPROTO;
+	}
+	req.msg3 = ++sequence;
+	/* v5: the mailbox sequence alone cannot detect cached SRAM data.
+	 * Match CX0's FNV-1a over the exact slots, including unused bytes.
+	 * Compute outside the IRQ-disabled mailbox transaction.
+	 */
+	req.msg4 = totals ? ACCOUNT_TAG : flow ? FLOW_TAG : 0;
+	check = 2166136261U ^ sequence ^ count ^ req.msg4;
+	for (i = 0; i < size; i++)
+		check = (check ^ bytes[i]) * 16777619U;
+
+	/* Use the same 32-bit SRAM accesses as the TOPS image loader. */
+	for (i = 0; i < size; i += sizeof(u32)) {
+		u32 word;
+
+		memcpy(&word, bytes + i, sizeof(word));
+		writel(word, npu.base + MIRROR_OFFSET + i);
+	}
+	wmb();
+	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
+	if (ret)
+		return ret;
+	/* The sequence and FNV receipt cover both the result and the
+	 * CCOUNT delta. Reject zero and durations beyond the 2 ms mailbox
+	 * timeout (allow one extra millisecond for clock granularity).
+	 */
+	elapsed = ack.msg1 ^ ~MIRROR_MAGIC;
+	if (totals) {
+		u32 *data = (u32 *)totals;
+
+		BUILD_BUG_ON(sizeof(*totals) != 384);
+		BUILD_BUG_ON(offsetof(struct dpdk_delta_batch, totals) != 1732);
+		if (ack.msg4 != ACCOUNT_TAG || ack.msg3 != sequence)
+			return -EPROTO;
+		for (i = 0; i < sizeof(*totals); i += sizeof(u32))
+			data[i / 4] = readl(npu.base + MIRROR_OFFSET + 2048 + i);
+		bytes = (const u8 *)totals;
+		for (i = 0; i < sizeof(*totals); i++)
+			check = (check ^ bytes[i]) * 16777619U;
+	}
+	if (!elapsed || (clock_hz && elapsed > 3 * (clock_hz / 1000)) ||
+	    ack.msg3 != sequence ||
+	    ack.msg2 != (((check ^ elapsed) * 16777619U) ^ ack.msg4) ||
+	    readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
+		return -EPROTO;
+	if (running)
+		record_cycles(elapsed);
+	*result = ack.msg4;
+	return 0;
+}
+
+/* Run after all INIT replies, before publishing success or enabling traffic.
+ * Distinct counters verify byte order, VLAN traversal and short-frame handling.
+ */
+int mtk_npu_mirror_selftest(void)
+{
+	static const struct dpdk_header frames[] = {
+		{ 14, { [12] = 0x08, 0x00 } },
+		{ 14, { [12] = 0x86, 0xdd } },
+		{ 14, { [12] = 0x08, 0x06 } },
+		{ 18, { [12] = 0x81, 0x00, [16] = 0x08, 0x06 } },
+		{ 18, { [12] = 0x81, 0x00, [16] = 0x08, 0x06 } },
+		{ 22, { [12] = 0x88, 0xa8, [16] = 0x81, 0x00, [20] = 0x86, 0xdd } },
+		{ 14, { [12] = 0x81, 0x00 } },
+		{ 13, { [12] = 0x08 } },
+	};
+	/* Reuse the same slots with different contents to detect stale lines. */
+	static const struct dpdk_header replacement[ARRAY_SIZE(frames)] = {
+		[0 ... ARRAY_SIZE(frames) - 1] = { 14, { [12] = 0x86, 0xdd } },
+	};
+	static const struct dpdk_flow_batch probe = {
+		.rule = {
+			{ .family = 4, .bits = 9, .dst = { 10, 128 }, .proto = 6,
+			  .first = { 1, 187 }, .last = { 1, 187 } },
+			{ .family = 6, .bits = 64, .dst = { 0x20, 1 }, .proto = 17,
+			  .first = { 0, 53 }, .last = { 0, 53 } },
+		},
+		.tuple = {
+			{ .family = 4, .proto = 6, .dst = { 10, 129 }, .dport = { 1, 187 } },
+			{ .family = 6, .proto = 17, .dst = { 0x20, 1 }, .dport = { 0, 53 } },
+			{ .family = 4, .proto = 6, .dst = { 10, 127 }, .dport = { 1, 187 } },
+		},
+	};
+	u32 result;
+	int ret = -EPROTO;
+
+	mutex_lock(&mirror_lock);
+	if (running || !mtk_npu_fw_mirror_capable() || npu.size < MIRROR_OFFSET + 4096)
+		goto out;
+	negotiated = false;
+	ret = exchange(frames, ARRAY_SIZE(frames), &result, false, NULL);
+	if (!ret && result != 0x04030201)
+		ret = -EPROTO;
+	if (!ret) {
+		ret = exchange(replacement, ARRAY_SIZE(replacement), &result, false, NULL);
+		if (!ret && result != (ARRAY_SIZE(replacement) << 8))
+			ret = -EPROTO;
+	}
+	if (!ret) {
+		ret = exchange((const u8 *)&probe + offsetof(struct dpdk_flow_batch, rule), 3, &result, true, NULL);
+		if (!ret && result != 0x021)
+			ret = -EPROTO;
+	}
+	negotiated = false;
+	fault = !!ret;
+out:
+	mutex_unlock(&mirror_lock);
+	return ret;
+}
+
+static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *expected,
+		    struct dpdk_delta_batch *a)
+{
+	u32 result;
+	u64 now;
+	int ret;
+
+	if (!mutex_trylock(&mirror_lock))
+		return -EAGAIN;
+	if (!available()) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	now = ktime_get_ns();
+	if (now < next_ns) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	/* Bound mailbox traffic even if several clients sample concurrently. */
+	next_ns = now + 4 * NSEC_PER_MSEC;
+	if (a) {
+		ret = exchange(a->rule, a->count, &result, false, &a->totals);
+		if (ret)
+			goto quarantine;
+		goto out;
+	}
+	if (f) {
+		unsigned int i;
+
+		ret = exchange((const u8 *)f + offsetof(struct dpdk_flow_batch, rule),
+			       f->count, &result, true, NULL);
+		if (ret)
+			goto quarantine;
+		for (i = 0; i < DPDK_FLOWS; i++) {
+			u32 id = (result >> (4 * i)) & 15;
+
+			if (id > DPDK_RULES || (id && (i >= f->count || !f->rule[id-1].family))) {
+				ret = -EPROTO;
+				goto quarantine;
+			}
+		}
+		f->result = result;
+		goto out;
+	}
+	ret = exchange(b->frame, b->count, &result, false, NULL);
+	if (ret)
+		goto quarantine;
+	/* Independently known L2 totals must agree before releasing the lock. */
+	if (expected && result != *expected) {
+		ret = -EBADMSG;
+		goto quarantine;
+	}
+	b->ipv4 = result;
+	b->ipv6 = result >> 8;
+	b->arp = result >> 16;
+	b->tagged = result >> 24;
+	if (b->ipv4 + b->ipv6 + b->arp > b->count || b->tagged > b->count) {
+		ret = -EPROTO;
+		goto quarantine;
+	}
+	goto out;
+quarantine:
+	rx_stop();
+	fault = true;
+	negotiated = false;
+	pr_warn("mtk-npu: mirror disabled until firmware reload (%d)\n", ret);
+out:
+	mutex_unlock(&mirror_lock);
+	return ret;
+}
+
+static bool valid_rules(const struct dpdk_rule *rule)
+{
+	unsigned int i;
+
+	for (i = 0; i < DPDK_RULES; i++) {
+		const struct dpdk_rule *r = &rule[i];
+
+		if ((r->family && r->family != 4 && r->family != 6) ||
+		    r->bits > (r->family == 4 ? 32 : 128) || r->pad ||
+		    (r->proto && r->proto != IPPROTO_TCP && r->proto != IPPROTO_UDP) ||
+		    memcmp(r->first, r->last, 2) > 0)
+			return false;
+	}
+	return true;
+}
+
+static long account_ioctl(void __user *ptr)
+{
+	struct dpdk_delta_batch *a;
+	unsigned int i;
+	int ret = -EINVAL;
+
+	a = memdup_user(ptr, sizeof(*a));
+	if (IS_ERR(a))
+		return PTR_ERR(a);
+	if (!a->count || a->count > DPDK_DELTAS || !valid_rules(a->rule))
+		goto out;
+	for (i = 0; i < a->count; i++) {
+		const struct dpdk_tuple *t = &a->delta[i].tuple;
+
+		if ((t->family != 4 && t->family != 6) ||
+		    (t->proto != IPPROTO_TCP && t->proto != IPPROTO_UDP) ||
+		    t->pad[0] >= a->count || t->pad[1] > 1 ||
+		    a->delta[i].hi >= BIT(16))
+			goto out;
+	}
+	ret = classify(NULL, NULL, NULL, a);
+	if (!ret && copy_to_user((u8 __user *)ptr + offsetof(struct dpdk_delta_batch, totals),
+				 &a->totals, sizeof(a->totals)))
+		ret = -EFAULT;
+out:
+	kfree_sensitive(a);
+	return ret;
+}
+
+static long flow_ioctl(void __user *ptr)
+{
+	struct dpdk_flow_batch f;
+	unsigned int i;
+	int ret;
+
+	if (copy_from_user(&f, ptr, sizeof(f)))
+		return -EFAULT;
+	if (!f.count || f.count > DPDK_FLOWS)
+		return -EINVAL;
+	if (!valid_rules(f.rule))
+		return -EINVAL;
+	for (i = 0; i < f.count; i++) {
+		const struct dpdk_tuple *t = &f.tuple[i];
+
+		if ((t->family != 4 && t->family != 6) ||
+		    (t->proto != IPPROTO_TCP && t->proto != IPPROTO_UDP) ||
+		    t->pad[0] || t->pad[1])
+			return -EINVAL;
+	}
+	ret = classify(NULL, &f, NULL, NULL);
+	if (!ret && copy_to_user(ptr, &f, offsetof(struct dpdk_flow_batch, rule)))
+		ret = -EFAULT;
+	return ret;
+}
+
+/* Optional GPL symbol resolved by the HNAT window reader only. Convert
+ * metadata to zero-padded L2 slots, never accept DMA addresses or skbs. */
+int mtk_npu_mirror_l2_v1(const __be16 (*l2)[2], u32 count)
+{
+	struct dpdk_batch *b;
+	u32 i, expected, v4 = 0, tagged = 0;
+	int ret = -EINVAL;
+
+	if (!l2 || !count || count > DPDK_BATCH)
+		return -EINVAL;
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->count = count;
+	for (i = 0; i < count; i++) {
+		struct dpdk_header *h = &b->frame[i];
+		u16 vlan = be16_to_cpu(l2[i][0]), type = be16_to_cpu(l2[i][1]);
+		u8 at = 12;
+
+		if (vlan) {
+			if (vlan != ETH_P_8021Q && vlan != ETH_P_8021AD)
+				goto out;
+			h->data[12] = vlan >> 8;
+			h->data[13] = vlan;
+			at += 4;
+			tagged++;
+		}
+		if (type != ETH_P_IP && type != ETH_P_IPV6)
+			goto out;
+		h->data[at] = type >> 8;
+		h->data[at + 1] = type;
+		h->len = at + 2;
+		v4 += type == ETH_P_IP;
+	}
+	expected = v4 | ((count - v4) << 8) | (tagged << 24);
+	ret = classify(b, NULL, &expected, NULL);
+out:
+	kfree_sensitive(b);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_npu_mirror_l2_v1);
+
+static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	void __user *ptr = (void __user *)arg;
+	struct dpdk_batch *b;
+	unsigned int i;
+	int ret = -EINVAL;
+
+	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED &&
+	    cmd != DPDK_FLOW_CLASSIFY && cmd != DPDK_ACCOUNT)
+		return -ENOTTY;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	if (cmd == DPDK_ACCOUNT)
+		return account_ioctl(ptr);
+	if (cmd == DPDK_FLOW_CLASSIFY)
+		return flow_ioctl(ptr);
+	b = memdup_user(ptr, sizeof(*b));
+	if (IS_ERR(b))
+		return PTR_ERR(b);
+	if (!b->count || b->count > DPDK_BATCH)
+		goto out;
+	for (i = 0; i < b->count; i++)
+		if (b->frame[i].len > sizeof(b->frame[i].data) || b->frame[i].reserved)
+			goto out;
+	ret = classify(b, NULL, NULL, NULL);
+	if (!ret && copy_to_user(ptr, b, offsetof(struct dpdk_batch, frame)))
+		ret = -EFAULT;
+out:
+	kfree_sensitive(b);
+	return ret;
+}
+
+static const struct proc_ops mirror_ops = {
+	.proc_open = mirror_open,
+	.proc_ioctl = mirror_ioctl,
+#ifdef CONFIG_COMPAT
+	.proc_compat_ioctl = compat_ptr_ioctl,
+#endif
+};
+
+void mtk_npu_mirror_init(void)
+{
+	BUILD_BUG_ON(MIRROR_PAGE + 4096 > L2SRAM_COM_LEN);
+	BUILD_BUG_ON(sizeof(struct dpdk_rule) != 24 || sizeof(struct dpdk_tuple) != 40);
+	BUILD_BUG_ON(offsetof(struct dpdk_tuple, dst) != 22);
+	BUILD_BUG_ON(sizeof(struct dpdk_flow_batch) != 520);
+	BUILD_BUG_ON(offsetof(struct dpdk_flow_batch, tuple) != 8 + 8 * 24);
+	/* CX0 scratch starts at offset 3072 and never shares the cookie line. */
+	BUILD_BUG_ON(sizeof_field(struct dpdk_batch, frame) != 3072);
+	BUILD_BUG_ON(3072 + 8 * 24 + 40 > 4096 - 128);
+	BUILD_BUG_ON(sizeof(struct dpdk_header) != 24);
+	BUILD_BUG_ON(DPDK_BATCH != 128);
+	BUILD_BUG_ON(sizeof(struct dpdk_batch) != 3080);
+	rx_endpoint = proc_create("mirror-rx", 0400, npu_proc_root, &rx_ops);
+	rx_progress_endpoint = proc_create_single("mirror-rx-progress", 0400, npu_proc_root,
+						  rx_progress_show);
+	endpoint = proc_create("mirror", 0600, npu_proc_root, &mirror_ops);
+	load_endpoint = proc_create_single("mirror-load", 0444, npu_proc_root, load_show);
+}
+
+void mtk_npu_mirror_exit(void)
+{
+	proc_remove(rx_progress_endpoint);
+	rx_progress_endpoint = NULL;
+	proc_remove(rx_endpoint);
+	cancel_delayed_work_sync(&rx_watchdog);
+	rx_endpoint = NULL;
+	proc_remove(load_endpoint);
+	load_endpoint = NULL;
+	proc_remove(endpoint);
+	endpoint = NULL;
+}

@@ -2,11 +2,14 @@
 from collections import defaultdict
 from pathlib import Path
 import fcntl
+import hashlib
+import ipaddress
 import json
 import re
 import socket
 import struct
 import subprocess
+import time
 
 _REQ = struct.Struct("@16sPHH")
 _SIZE = 4 + 544 * 18
@@ -150,6 +153,37 @@ def normalize(report, query=None, scopes=network_scope):
 _ABI_PATH = Path("/sys/module/mt_wifi/parameters/be14_identity_abi")
 _HEADER = struct.Struct("<4sQ")
 _PEER = struct.Struct("<6s6s6sBQQ")
+_STATS_PATH = _ABI_PATH.with_name("be14_link_stats_abi")
+_STATS_PEER = struct.Struct("<6s6s6sBQQBBB5Q")
+_MPDU_PATH = _ABI_PATH.with_name("be14_mpdu_abi")
+_MPDU_PEER = struct.Struct(_STATS_PEER.format + "Q")
+_UPLINK_PATH = _ABI_PATH.with_name("be14_uplink_abi")
+_UPLINK_PEER = struct.Struct(_STATS_PEER.format + "4sBII")
+_DUAL_PATH = _ABI_PATH.with_name("be14_dual_abi")
+_DUAL_PEER = struct.Struct(_UPLINK_PEER.format + "16sBII")
+_COUNTERS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "tx_retries")
+
+
+class PeerRecords(dict):
+    # Only identities participate in the before/after comparison. Traffic
+    # counters may advance between reads of the same accepted association.
+    def __init__(self):
+        super().__init__()
+        self.metrics = {}
+        self.tx_mpdus = {}
+        self.setup = set()
+        self.link_counts = {}
+        self.uplink = {}
+        self.uplink6 = {}
+
+
+def has_link_stats():
+    try:
+        return _STATS_PATH.read_bytes() in (b"1", b"1\n")
+    except OSError:
+        return False
+
+
 _MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 
 
@@ -171,20 +205,66 @@ def _port(v):
         return n, b, s, r
 
 
-def _live_roles(sock, iface, bssid):
+def _controller_roles(sock, iface, bssid):
+    result = _counter_roles(sock, iface, bssid)
+    if not result or not any(row[0] == 2 for row in result[1].values()):
+        return result
+    # BML4 and BML6 share the cookie and peer identities, not the counters.
+    # An optional observation must never replace MPDU data or hide a VAP.
+    try:
+        if _UPLINK_PATH.read_bytes() not in (b"1", b"1\n"):
+            return result
+        extra = _live_roles(sock, iface, bssid, uplink=True)
+    except OSError:
+        return result
+    records = result[1]
+    if (extra == result and extra[1].setup == records.setup
+            and extra[1].link_counts == records.link_counts):
+        records.uplink = extra[1].uplink
+        records.has_uplink = True
+    return result
+
+
+def _counter_roles(sock, iface, bssid):
+    # Keep legacy peer discovery usable during staged upgrades.
+    try:
+        if _MPDU_PATH.read_bytes() in (b"1", b"1\n"):
+            return _live_roles(sock, iface, bssid, mpdu=True)
+    except OSError:
+        pass
+    return _live_roles(sock, iface, bssid)
+
+
+def _live_roles(sock, iface, bssid, uplink=False, mpdu=False, dual=False):
     from array import array
-    cap = _HEADER.size + 544 * _PEER.size
+    extended = has_link_stats()
+    record = _STATS_PEER if extended else _PEER
+    flag, expected = (0x4d33, b"BML3") if extended else (0x4d32, b"BML2")
+    if dual:
+        if not extended or not uplink:
+            return None
+        record, flag, expected = _DUAL_PEER, 0x4d39, b"BML7"
+    elif uplink:
+        if not extended:
+            return None
+        record, flag, expected = _UPLINK_PEER, 0x4d35, b"BML4"
+    if mpdu:
+        if uplink or not extended:
+            return None
+        record, flag, expected = _MPDU_PEER, 0x4d38, b"BML6"
+    cap = _HEADER.size + 544 * record.size
     buf = array("B", bytes(65535))
-    req = bytearray(_REQ.pack(iface.encode(), buf.buffer_info()[0], cap, 0x4d32).ljust(32, b"\0"))
+    req = bytearray(_REQ.pack(iface.encode(), buf.buffer_info()[0], cap, flag).ljust(32, b"\0"))
     fcntl.ioctl(sock, 0x8bff, req)
     size = _REQ.unpack_from(req)[2]
-    if not _HEADER.size <= size <= cap or (size - _HEADER.size) % _PEER.size:
+    if not _HEADER.size <= size <= cap or (size - _HEADER.size) % record.size:
         return None
     magic, cookie = _HEADER.unpack_from(buf)
-    if magic != b"BML2" or not cookie:
+    if magic != expected or not cookie:
         return None
-    out = {}
-    for ap, raw_link, raw_owner, role, gen, ticket in _PEER.iter_unpack(bytes(buf[_HEADER.size:size])):
+    out = PeerRecords()
+    out.has_uplink = uplink
+    for ap, raw_link, raw_owner, role, gen, ticket, *extra in record.iter_unpack(bytes(buf[_HEADER.size:size])):
         link, owner = raw_link.hex(":"), raw_owner.hex(":")
         if (ap.hex(":") != bssid or not _unicast(link) or link in out or link == bssid
                 or role not in (0, 1, 2) or (role == 0 and (gen or any(raw_owner)))
@@ -192,10 +272,45 @@ def _live_roles(sock, iface, bssid):
                 or (role == 1 and owner != link) or bool(ticket) != (role == 2)):
             return None
         out[link] = (role, owner, gen, ticket)
+        if extended:
+            if dual:
+                *extra, raw, age, port, bridge = extra
+                if any(raw) or age or port or bridge:
+                    addr = ipaddress.IPv6Address(raw)
+                    if (role != 2 or age >= 120 or not port or not bridge or port == bridge
+                            or not (raw[0] >> 5 == 1 or raw[0] & 0xfe == 0xfc or addr.is_link_local)):
+                        return None
+                    out.uplink6[link] = str(addr), port, bridge, age
+            if uplink:
+                *extra, raw, age, port, bridge = extra
+                if age == 255 and role and not (any(raw) or port or bridge):
+                    out.uplink[link] = False
+                elif any(raw) or age or port or bridge:
+                    if not role or not any(raw) or age >= 120 or not port or not bridge or port == bridge:
+                        return None
+                    out.uplink[link] = str(ipaddress.IPv4Address(raw)), port, bridge, age
+            setup, links, mask, *values = extra
+            if mpdu:
+                total = values.pop()
+                if mask & 8 and role:
+                    out.tx_mpdus[link] = total
+                    mask &= ~8
+                elif total:
+                    return None
+            bits = (1, 1, 2, 2, 4)
+            if (setup not in (0, 1) or (setup and role != 2) or (not role and (links or mask))
+                    or mask & ~7 or any(v and not mask & bit for v, bit in zip(values, bits))
+                    or (role == 1 and links != 1) or (role == 2 and (mask & 2 or not 1 <= links <= 16))):
+                return None
+            if setup:
+                out.setup.add(link)
+            if role:
+                out.metrics[link] = {field: v for field, v, bit in zip(_COUNTERS, values, bits) if mask & bit}
+                out.link_counts[link] = links
     return cookie, out
 
 
-def _census(ports, query=_live_roles, scopes=network_scope):
+def _census(ports, query=_controller_roles, scopes=network_scope):
     out = {}
     if ports and runtime_abi() == 2:
         try:
@@ -219,22 +334,569 @@ def _census(ports, query=_live_roles, scopes=network_scope):
     return out
 
 
+def _json_rows(args, kind):
+    try:
+        result = json.loads(subprocess.check_output(args, timeout=1, stderr=subprocess.DEVNULL))
+        if isinstance(result, kind):
+            return result
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return kind()
+
+
+def _l3_device(scope, device, vlan_cache):
+    if (not scope or not isinstance(device, str) or not _IFACE.fullmatch(device)
+            or not _IFACE.fullmatch(scope[0])):
+        return False
+    bridge, vid = scope
+    if vid is None:
+        return device == bridge
+    if device == bridge:
+        if "self" not in vlan_cache:
+            vlan_cache["self"] = _json_rows(["bridge", "-j", "vlan", "show"], list)
+        matches = [r.get("vlans") for r in vlan_cache["self"] if isinstance(r, dict) and r.get("ifname") == bridge]
+        if len(matches) != 1 or not isinstance(matches[0], list):
+            return False
+        rows = [v for v in matches[0] if isinstance(v, dict) and isinstance(v.get("flags"), list)
+                and "PVID" in v["flags"]]
+        return (len(rows) == 1 and rows[0].get("vlan") == vid and rows[0].get("vlanEnd", vid) == vid
+                and "Egress Untagged" in rows[0]["flags"])
+    # Do not guess from a device name: a VLAN upper can be renamed.
+    if "links" not in vlan_cache:
+        vlan_cache["links"] = _json_rows(["ip", "-j", "-d", "link", "show"], list)
+    for row in vlan_cache["links"]:
+        if not isinstance(row, dict) or row.get("ifname") != device or row.get("link") != bridge:
+            continue
+        info = row.get("linkinfo") or {}
+        if isinstance(info, dict) and info.get("info_kind") == "vlan":
+            data = info.get("info_data") or {}
+            if isinstance(data, dict) and data.get("id") == vid and data.get("protocol") == "802.1Q":
+                return True
+    return False
+
+
+def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None, claims6=None):
+    # Only current, positive evidence. An absent lease source is normal on
+    # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
+    addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
+    if not devices:
+        return addresses, names
+
+    def add(dev, mac, value, name=None, family=None):
+        if not _unicast(mac) or not isinstance(value, str) or "%" in value:
+            return
+        try:
+            ip = ipaddress.ip_address(value)
+        except ValueError:
+            return
+        if ((family and ip.version != family) or ip.is_multicast or ip.is_unspecified or ip.is_loopback
+                or (ip.version == 4 and str(ip) == "255.255.255.255")):
+            return
+        key = dev, mac, ip.version
+        addresses[key].add(str(ip))
+        owners[dev, str(ip)].add(mac)
+        if isinstance(name, str) and 0 < len(name) <= 96 and name.strip() and not re.search(r"[\x00-\x1f\x7f<>]", name):
+            names[dev, mac, str(ip)].add(name)
+
+    # A bridge can keep forwarding long after the AP stops exchanging
+    # packets with a peer. Keep aging neighbors separate from live evidence.
+    pending, pending6 = defaultdict(list), defaultdict(dict)
+    args = (["ip", "-j", "-s", "neigh", "show"] if cache is not None else
+            ["ip", "-j", "neigh", "show", "nud", "reachable"])
+    for row in _json_rows(args, list):
+        if not isinstance(row, dict):
+            continue
+        dev, mac, value = row.get("dev"), str(row.get("lladdr", "")).lower(), row.get("dst")
+        flags = row.get("flags", [])
+        if (not isinstance(dev, str) or dev not in devices or not _unicast(mac)
+                or not isinstance(flags, list) or "proxy" in flags or row.get("proxy")):
+            continue
+        if row.get("state") == ["REACHABLE"] or (cache is None and "state" not in row):
+            add(dev, mac, value)
+        elif (len(devices[dev]) == 1 and row.get("state") in (["STALE"], ["DELAY"], ["PROBE"])
+              and isinstance(value, str) and not flags and not row.get("extern_learn")):
+            try:
+                ip = ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            if ip.version == 6:
+                if (display_v6 is not None and "%" not in value and not ip.ipv4_mapped
+                        and not (ip.is_multicast or ip.is_unspecified or ip.is_loopback)):
+                    pending6[dev, str(ip)][mac] = row.get("confirmed")
+                continue
+            if not (ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved):
+                pending[dev, mac].append((str(ip), row.get("confirmed")))
+    if claims6 is not None:
+        for key, peers in owners.items():
+            if ":" in key[1]:
+                claims6[key].update(peers)
+        for key, peers in pending6.items():
+            claims6[key].update(peers)
+    # An aging NDP record is only a display candidate. Never use it for
+    # inform, model discovery or as a substitute for a live conflicting owner.
+    for (dev, ip), peers in pending6.items():
+        if len(peers) == 1 and not owners.get((dev, ip)):
+            mac, age = next(iter(peers.items()))
+            if type(age) is int and 0 <= age < 300:
+                display_v6[dev, mac].append((ip, age))
+    groups = _json_rows(["ubus", "-t", "1", "call", "dhcp", "ipv4leases"], dict).get("device", {})
+    for dev, group in groups.items() if isinstance(groups, dict) else ():
+        if dev not in devices or len(devices[dev]) != 1 or not isinstance(group, dict):
+            continue
+        leases = group.get("leases")
+        for row in leases if isinstance(leases, list) else ():
+            if (not isinstance(row, dict) or type(row.get("valid")) != int
+                    or (row["valid"] <= 0 and row["valid"] != -1)):
+                continue
+            flags, mac = row.get("flags"), row.get("mac")
+            if (not isinstance(flags, list) or "bound" not in flags or "removing" in flags or
+                    "reconfiguring" in flags or not isinstance(mac, str) or not re.fullmatch("[0-9A-Fa-f]{12}", mac)):
+                continue
+            add(dev, ":".join(mac[i:i + 2] for i in range(0, 12, 2)).lower(), row.get("address"),
+                None if "broken-hostname" in flags else row.get("hostname"), 4)
+    # Do this before dropping address conflicts. A rejected lease must
+    # never reappear via a weaker source. Cache data cannot veto live data.
+    if cache is not None:
+        if claims is None:
+            claims = defaultdict(set)
+        for (dev, ip), macs in owners.items():
+            if ":" not in ip:
+                claims[dev, ip].update(macs)
+        for (dev, mac), values in pending.items():
+            for ip, _ in values:
+                claims[dev, ip].add(mac)
+        for (dev, mac), values in pending.items():
+            if len(values) != 1 or addresses.get((dev, mac, 4)):
+                continue
+            ip, age = values[0]
+            if (len(claims[dev, ip]) == 1 and not owners.get((dev, ip))
+                    and type(age) is int and age >= 0 and (controller or age < 3600)):
+                # Informs validate older entries against uninterrupted, live
+                # radio evidence in _mld_address. LuCI keeps its one-hour cap.
+                cache[dev, mac] = ip, age
+    for (dev, ip), macs in owners.items():
+        if len(macs) > 1:
+            for mac in macs:
+                addresses[dev, mac, ipaddress.ip_address(ip).version].discard(ip)
+                names.pop((dev, mac, ip), None)
+    return addresses, names
+
+
+def _learned_ports():
+    # Only the bridge master's dynamic entry proves the forwarding port.
+    # A self entry, static mapping, remote VTEP or ambiguous VLAN cannot.
+    ports = defaultdict(list)
+    for r in _json_rows(["bridge", "-j", "-s", "fdb", "show"], list):
+        if not isinstance(r, dict) or not isinstance(r.get("master"), str):
+            continue
+        mac, flags = str(r.get("mac", "")).lower(), r.get("flags")
+        if not _unicast(mac):
+            continue
+        vid, age = r.get("vlan"), r.get("updated")
+        if (r.get("state") != "" or flags not in ([], ["offload"]) or "dst" in r
+                or type(age) is not int or not 0 <= age < 300
+                or (vid is not None and type(vid) is not int)):
+            ports[r["master"], mac].append(None)
+        else:
+            ports[r["master"], mac].append((r.get("ifname"), vid, age))
+    return ports
+
+
+def _cache_hint(candidate, ports, scope, owner, iface, uptime):
+    if not scope or not candidate or type(uptime) is not int:
+        return
+    learned = ports.get((scope[0], owner), ())
+    if len(learned) != 1 or not learned[0] or learned[0][:2] != (iface, scope[1]):
+        return
+    ip, confirmed = candidate
+    # Both quantities are ages in whole seconds. Allow for rounding,
+    # and reject confirmations from an earlier association.
+    if max(confirmed, learned[0][2]) + 1 < uptime:
+        return ip
+
+
+def _display_roles(sock, iface, bssid):
+    # BML4 is optional. Never lose the station list if the extension is
+    # unavailable, permission is denied, or an older module just took over.
+    try:
+        if _UPLINK_PATH.read_bytes() in (b"1", b"1\n"):
+            result = _live_roles(sock, iface, bssid, uplink=True)
+            if result is not None:
+                return result
+    except OSError:
+        pass
+    return _live_roles(sock, iface, bssid)
+
+
+def _station_roles(sock, iface, bssid):
+    # Only the LuCI station tables need IPv6 observations. A staged upgrade
+    # or refused extension must not suppress the existing IPv4 census.
+    try:
+        if _DUAL_PATH.read_bytes() in (b"1", b"1\n"):
+            result = _live_roles(sock, iface, bssid, uplink=True, dual=True)
+            if result is not None:
+                return result
+    except OSError:
+        pass
+    return _display_roles(sock, iface, bssid)
+
+
+def _display_census(ports):
+    return _census(ports, query=_display_roles)
+
+
+def _local_subnets():
+    subnets, own = defaultdict(set), set()
+    for row in _json_rows(["ip", "-j", "-4", "address", "show"], list):
+        if not isinstance(row, dict) or not isinstance(row.get("addr_info"), list):
+            continue
+        name, index = row.get("ifname"), row.get("ifindex")
+        for info in row["addr_info"]:
+            if not isinstance(info, dict) or not isinstance(info.get("local"), str):
+                continue
+            own.add(info["local"])
+            prefix = info.get("prefixlen")
+            if (not isinstance(name, str) or type(index) is not int or info.get("family") != "inet"
+                    or type(prefix) is not int or not 1 <= prefix <= 30 or info.get("scope") != "global"
+                    or "peer" in info or info.get("tentative") or info.get("dadfailed")):
+                continue
+            try:
+                subnets[name, index].add(ipaddress.IPv4Network((info["local"], prefix), strict=False))
+            except ValueError:
+                continue
+    return subnets, own
+
+
+def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None,
+                    station_view=False, ingress6=None):
+    # Keep this separate from leases and fingerprints. An
+    # authenticated peer can still choose its own source address. A dynamic
+    # bridge entry for its owner must point at the same native ingress port.
+    candidates, owners, blocked = {}, defaultdict(set), set()
+    previous = dict(recent or {})
+    if recent is not None:
+        recent.clear()
+    now = int(time.monotonic())
+    # Even a BSS that changed while iwinfo was running can contradict a
+    # cache hit on a stable port. Either snapshot can veto a hint, but only
+    # the stable group below can supply one. Never compare across VLANs.
+    for census in ({p: item[1] for p, item in before.items()}, after):
+        for _, scope, _, records in census.values():
+            if not scope or scope[1] is not None:
+                continue
+            for link, sample in getattr(records, "uplink", {}).items():
+                if sample:
+                    owners[scope[0], sample[0]].add(records[link][1])
+    for owner, group in keys.items():
+        # Tagged or unobserved peers keep their independent neighbor path.
+        if any(not realm[2] or realm[2][1] is not None for _, _, _, _, _, realm, _ in group):
+            continue
+        values, ports, setup = {}, {}, set()
+        members = []
+        can_hold = recent is not None
+        invalid = False
+        for i, s, link, _, role, realm, _ in group:
+            p = _port(vaps[i])
+            dev = domains.get(p)
+            prev, cur = before[p][1][3], after[p][3]
+            if (i in bad or not dev or realm[2] != (dev, None) or len(devices[dev]) != 1
+                    or (role == 2 and (prev.link_counts.get(link) != len(group) or
+                        cur.link_counts.get(link) != len(group) or (link in prev.setup) != (link in cur.setup)))):
+                invalid = True
+            can_hold &= all(getattr(r, "has_uplink", False) for r in (prev, cur))
+            members.append((p, realm, after[p][:3], link, cur[link], link in cur.setup))
+            if role == 1 or link in cur.setup:
+                setup.add(after[p][0])
+            ports[after[p][0]] = (p[0], dev, s.get("uptime"))
+            first, last = (getattr(r, "uplink", {}).get(link) for r in (prev, cur))
+            if first is None and last is None:
+                continue
+            # A forwarded packet can move between members even while
+            # reading the two snapshots. Both ports must belong to this
+            # connection, and the final one must match the dynamic FDB.
+            switched = (station_view and role == 2 and first and last and
+                        first[0] == last[0] and first[2] == last[2] and
+                        first[1] in {after[_port(vaps[j])][0] for j, *_ in group})
+            if not first or not last or (first[:3] != last[:3] and not switched):
+                blocked.add(owner)
+                continue
+            key = (*last[:3], dev)
+            values[key] = min(last[3], values.get(key, last[3]))
+            for sample in (first, last):
+                if type(s.get("uptime")) is not int or sample[3] + 1 >= s["uptime"]:
+                    blocked.add(owner)
+        # The setup link anchors the identity, not necessarily the data
+        # path. Accept another member only when the driver's actual ingress
+        # and the unique, dynamic FDB entry agree. Reject ambiguous samples.
+        session = _digest(sorted(members)) if can_hold else None
+        if values:
+            age = min(values.values())
+            newest = [v for v in values if values[v] == age]
+            # Ages have whole-second resolution. Two active MLO links can
+            # tie for the same source. Only the current FDB port breaks a
+            # tie in the display path. Keep controller selection strict.
+            if len(newest) > 1 and (recent is not None or station_view):
+                current = learned.get((newest[0][3], owner), ())
+                if len(current) == 1 and current[0]:
+                    newest = [v for v in newest if v[1] in ports and ports[v[1]][0] == current[0][0]]
+            if (len(newest) != 1 or len({(a, br, d) for a, _, br, d in values}) != 1
+                    or any(port not in ports for _, port, _, _ in values)):
+                blocked.add(owner)
+                continue
+            ip, port, master, dev = newest[0]
+            seen = now - age
+        elif session and session in previous and owner not in blocked:
+            ip, port, master, seen = previous[session]
+            if port not in ports or not 0 <= now - seen < 300:
+                continue
+            dev = ports[port][1]
+            # Old data cannot veto a current observation or a neighbor.
+            if (owners.get((dev, ip), set()) - {owner} or claims.get((dev, ip), set()) - {owner}
+                    or any(d == dev and addr != ip and owner in macs for (d, addr), macs in claims.items())):
+                continue
+            owners[dev, ip].add(owner)
+        else:
+            continue
+        if invalid or len(setup) != 1 or len({v[1] for v in ports.values()}) != 1:
+            blocked.add(owner)
+            continue
+        learned_at = learned.get((dev, owner), ())
+        iface, _, uptime = ports.get(port, (None, None, None))
+        # The bridge learns one port per MLD, not one per protocol.
+        # A newer authenticated IPv6 frame may have moved that entry.
+        # Keep the original IPv4 ingress and age for all cache checks.
+        expected = iface
+        if station_view and group[0][4] == 2 and ingress6:
+            evidence = ingress6.get((dev, master, owner))
+            if evidence and evidence[1] <= now - seen:
+                expected = evidence[0]
+        if (type(uptime) is not int or now - seen + 1 >= uptime
+                or len(learned_at) != 1 or not learned_at[0]
+                or learned_at[0][:2] != (expected, None) or learned_at[0][2] + 1 >= uptime
+                or claims.get((dev, ip), set()) - {owner}
+                or any(d == dev and addr != ip and owner in macs for (d, addr), macs in claims.items())):
+            blocked.add(owner)
+        candidates[owner] = dev, ip, master, iface, session, port, seen
+    hints = {}
+    if candidates:
+        subnets, own = _local_subnets()
+        for owner, (dev, ip, master, iface, session, port, seen) in candidates.items():
+            addr = ipaddress.IPv4Address(ip)
+            if (owners[dev, ip] != {owner} or ip in own or addr.is_link_local or addr.is_loopback
+                    or addr.is_multicast or addr.is_reserved or addr.packed[0] == 0
+                    or not any(addr in net and addr not in (net.network_address, net.broadcast_address)
+                               for net in subnets[dev, master])):
+                blocked.add(owner)
+            if owner not in blocked:
+                hints[owner, iface] = ip
+                if session:
+                    # Cache the observation time, never the display time.
+                    recent[session] = (ip, port, master, seen)
+    for k in list(cache):
+        if k[1] in blocked or (owners.get((k[0], cache[k][0]), set()) - {k[1]}):
+            del cache[k]
+    return hints
+
+
+def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, claims, ingress):
+    # A bridge may forward an entire IPv6 session without creating an NDP
+    # entry on the AP. Keep these observations out of identity and inform.
+    for census in ({p: row[1] for p, row in before.items()}, after):
+        for _, scope, _, records in census.values():
+            if scope and scope[1] is None:
+                for link, sample in getattr(records, "uplink6", {}).items():
+                    claims[scope[0], sample[0]].add(records[link][1])
+    pending = []
+    for owner, group in keys.items():
+        if (group[0][4] != 2 or any(row[0] in bad for row in group)
+                or _setup_link(group, vaps, before, after) is None):
+            continue
+        dev = domains.get(_port(vaps[group[0][0]]))
+        if not dev or len(devices[dev]) != 1 or any(
+                realm[2] != (dev, None) or domains.get(_port(vaps[i])) != dev
+                for i, _, _, _, _, realm, _ in group):
+            continue
+        # Firmware can redirect a frame to the setup WCID. Validate the
+        # actual ingress against all members of this same stable group.
+        ports = {after[_port(vaps[i])][0]: (vaps[i]["name"], sta.get("uptime"))
+                 for i, sta, *_ in group}
+        for i, sta, link, _, _, realm, _ in group:
+            p = _port(vaps[i])
+            first, last = (getattr(r, "uplink6", {}).get(link)
+                           for r in (before[p][1][3], after[p][3]))
+            # The setup WCID can stay the same across an ingress switch.
+            # Require both samples on this MLD and the same bridge/address.
+            if (not first or not last or first[0] != last[0] or first[2] != last[2]
+                    or first[1] not in ports):
+                continue
+            prior_uptime = ports[first[1]][1]
+            if type(prior_uptime) is not int or first[3] + 1 >= prior_uptime:
+                continue
+            addr, port, bridge, age = last
+            iface, uptime = ports.get(port, (None, None))
+            if (claims[dev, addr] != {owner} or type(sta.get("uptime")) is not int or
+                    max(age, first[3]) + 1 >= sta["uptime"] or
+                    not _cache_hint((addr, max(age, first[3])), learned, realm[2],
+                                    owner, iface, uptime)):
+                continue
+            pending.append((dev, bridge, owner, addr, iface, age))
+    result = defaultdict(set)
+    if pending:
+        links, local = set(), set()
+        for row in _json_rows(["ip", "-j", "address", "show"], list):
+            if (not isinstance(row, dict) or type(row.get("ifindex")) is not int or
+                    not isinstance(row.get("ifname"), str) or not isinstance(row.get("addr_info"), list)):
+                continue
+            links.add((row["ifname"], row["ifindex"]))
+            for info in row["addr_info"]:
+                if isinstance(info, dict) and isinstance(info.get("local"), str):
+                    try:
+                        local.add(str(ipaddress.IPv6Address(info["local"])))
+                    except ValueError:
+                        continue
+        for dev, bridge, owner, addr, iface, age in pending:
+            if (dev, bridge) in links and addr not in local:
+                result[dev, owner].add(addr)
+                key = dev, bridge, owner
+                if key not in ingress or age < ingress[key][1]:
+                    ingress[key] = iface, age
+    return result
+
+
+def _digest(parts):
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def _setup_link(group, vaps, before, after):
+    setup = []
+    for i, _, link, *_ in group:
+        p = _port(vaps[i])
+        prior, current = before[p][1][3], after[p][3]
+        if (getattr(prior, "link_counts", {}).get(link) != len(group)
+                or getattr(current, "link_counts", {}).get(link) != len(group)
+                or (link in prior.setup) != (link in current.setup)):
+            return None
+        if link in current.setup:
+            setup.append(i)
+    return setup[0] if len(setup) == 1 else None
+
+
+def _report_link(group, vaps, before, after, setup, active=None):
+    # Only choose where to attach an independently verified MLD address.
+    # Preserve every physical MAC and both of its own rate samples. When
+    # WCID ingress was verified, do not fall back to an idle setup link.
+    def rank(row):
+        i, station, link, *_ = row
+        p = _port(vaps[i])
+        first, last = (getattr(records, "metrics", {}).get(link, {})
+                       for records in (before[p][1][3], after[p][3]))
+        # Count traffic only across the two snapshots of this association.
+        # Lifetime totals, rate magnitude and RSSI do not establish activity.
+        fields = ("rx_bytes", "tx_bytes")
+        moving = (all(k in first and k in last and last[k] >= first[k] for k in fields)
+                  and any(last[k] > first[k] for k in fields))
+        # A 1 Mbps WEXT word is suppressed on MLO by finish() below.
+        directions = sum(station.get(k) not in (None, 1000) for k in ("rx_rate", "tx_rate"))
+        return (not moving, -directions, i != setup, vaps[i]["name"])
+
+    candidates = (r for r in group if active is None or r[0] in active)
+    return min(candidates, key=rank)[0]
+
+
+def _mld_address(group, vaps, before, after, domains, ip, neighbors, cache, previous, current):
+    # Network selects the row with the MLD MAC, then a row with an IP,
+    # then the lowest link MAC. On a bridge that can switch the summary
+    # to an idle affiliate as soon as a neighbor leaves REACHABLE.
+    _, _, _, owner, _, realm, _ = group[0]
+    dev = realm[2][0]
+    active, members = {}, []
+    for i, _, link, *_ in group:
+        p = _port(vaps[i])
+        if domains.get(p[:2]) != (realm[3], dev):
+            return None
+        first, last = before[p][1][3], after[p][3]
+        if not all(getattr(r, "has_uplink", False) for r in (first, last)):
+            return None
+        members.append((p, after[p][:3], link, last[link], link in last.setup))
+        # BML4 is indexed by physical WCID. Its bridge ingress can be
+        # a different member. Do not infer the radio from the FDB alone.
+        if first.uplink.get(link) and last.uplink.get(link):
+            active[i] = last.uplink[link][3]
+    if not active:
+        return None
+    # A kernel neighbor must still independently agree on every poll.
+    # After an hour require continuous proof from the same association.
+    # Only a new radio sample advances the deadline, never the poll time.
+    session = _digest((realm, ip, sorted(members)))
+    now = int(time.monotonic())
+    live = neighbors.get((dev, owner, 4))
+    if live:
+        if live != {ip}:
+            return None
+    else:
+        value, age = cache.get((dev, owner), (None, None))
+        if value != ip or (age >= 3600 and (session not in previous or not 0 <= now - previous[session] < 120)):
+            return None
+    current[session] = now - min(active.values())
+    return active
+
+
+def _controller_retries(station, link, prior, current):
+    # Network divides retries by retries + wifi_tx_attempts + wifi_tx_dropped.
+    # A lone retry counter is therefore displayed as 100%, even with tx_packets.
+    # MTK counts a retried MPDU once. Report the complementary MPDU count,
+    # never the MLD-wide MSDU count or an interface drop counter.
+    for field in ("tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"):
+        station.pop(field, None)
+
+    def pair(records):
+        total = getattr(records, "tx_mpdus", {}).get(link)
+        retry = getattr(records, "metrics", {}).get(link, {}).get("tx_retries")
+        if total is not None and retry is not None and 0 <= retry <= total < 1 << 63:
+            return total, retry
+
+    old, new = pair(prior), pair(current)
+    if old and new and (new[0] or current[link][0] == 2) and 0 <= new[1] - old[1] <= new[0] - old[0]:
+        station.update(tx_retries=new[1], wifi_tx_attempts=new[0] - new[1])
+
+
 class InformIdentity:
-    def __init__(self, sample=None, track_vap_links=False):
+    def __init__(self, sample=None, track_vap_links=False, controller=False):
         self.ports = {}
-        self.sample = sample or _census
+        self.controller = controller
+        self.station_view = False
+        self.display_sources = None
+        self.confirmed_sources = {}
+        self.sample = sample or (_census if controller else _display_census)
         self.track_vap_links = bool(track_vap_links)
 
+    def _snapshot(self, ports):
+        if self.station_view and not self.controller and self.sample is _display_census:
+            return _census(ports, query=_station_roles)
+        return self.sample(ports)
+
     def before(self):
-        return {p: (self.ports[p], v) for p, v in self.sample(self.ports).items()}
+        return {p: (self.ports[p], v) for p, v in self._snapshot(self.ports).items()}
 
     def remember(self, aps):
         # Only the identities of AP interfaces are kept between polls.
-        self.ports = {p: v.get("identity_network") for v in aps if v.get("sta_table") and (p := _port(v))}
+        self.ports = {p: v.get("identity_network") for v in aps if (p := _port(v))}
+
+    def discover(self, aps, before):
+        self.remember(aps)
+        if any(v.get("sta_table") and (p := _port(v)) and
+               (p not in before or self.ports[p] != before[p][0]) for v in aps):
+            current = self.before()
+            if any(p not in before or net != before[p][0] for p, (net, _) in current.items()):
+                return current
 
     def finish(self, report, before, static_networks):
-        counts = {} if self.track_vap_links else None
+        counts = {} if self.track_vap_links and not self.controller else None
         self.vap_link_counts = counts
+        self.incomplete_vaps = set()
+        self.mld_links = set()
+        prior_sources, self.confirmed_sources = self.confirmed_sources, {}
+        self.model_edits = {}
         vaps = report.get("vap_table", ())
         if runtime_abi() != 2:
             for table in ("vap_table", "radio_table", "radio_table_stats"):
@@ -248,7 +910,7 @@ class InformIdentity:
         rows, keys, raw = {}, defaultdict(list), defaultdict(list)
         tickets = defaultdict(list)
         names, bssids = defaultdict(list), defaultdict(list)
-        bad, partial, ports = set(), set(), set()
+        bad, uncertain, partial, ports = set(), set(), set(), set()
         for i, v in enumerate(vaps):
             p = _port(v)
             if isinstance(v.get("name"), str):
@@ -260,7 +922,30 @@ class InformIdentity:
             elif isinstance(v["sta_table"], list) and p:
                 ports.add(p)
         ports = {p for p in ports if len(names[p[0]]) == 1 and len(bssids[p[1]]) == 1}
-        after = self.sample(ports)
+        l3_domains = {}
+        vlan_cache, devices = {}, defaultdict(set)
+        for p, (_, (_, scope, _, records)) in before.items():
+            meta = getattr(report, "address_domains", {}).get(p[:2])
+            if records and meta and _l3_device(scope, meta[1], vlan_cache):
+                l3_domains[p] = meta[1]
+                devices[meta[1]].add(meta[0])
+        cache, ip_claims = {}, defaultdict(set)
+        display_v6 = defaultdict(list) if self.station_view and not self.controller else None
+        claims6 = defaultdict(set) if display_v6 is not None else None
+        recent = None if self.controller else self.display_sources
+        observe = bool(recent) or any(
+            getattr(records, "uplink", None) and (not self.controller or getattr(records, "has_uplink", False))
+            for _, (_, _, _, records) in before.values())
+        neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
+                                            ip_claims, self.controller, display_v6, claims6)
+        has_v6 = display_v6 is not None and any(
+            getattr(item[3], "uplink6", None) for _, item in before.values())
+        learned = _learned_ports() if cache or observe or display_v6 or has_v6 else {}
+        after = self._snapshot(ports)
+        # The first observation or a conflict may arrive between the two
+        # reads. Check it before falling back to an older neighbor entry.
+        if cache and not observe:
+            observe = any(getattr(item[3], "uplink", None) for item in after.values())
         for i, v in enumerate(vaps):
             p, ss = _port(v), v.get("sta_table")
             if ss is None:
@@ -297,10 +982,16 @@ class InformIdentity:
                     continue
                 seen.add(link)
                 role, key, gen, ticket = records[link]
+                if role == 0:
+                    uncertain.add(i)
+                    continue
                 if role not in (1, 2) or not gen or key in bssids or link in bssids:
                     bad.add(i)
                     continue
                 group = (p[2], v.get("id"), net, static_networks.get((p[0], p[1])))
+                if role == 2 and (not net or not group[3] or (self.controller and not group[1])):
+                    bad.add(i)
+                    continue
                 row = (i, s, link, key, role, group, ticket)
                 rows.setdefault(i, []).append(row)
                 keys[key].append(row)
@@ -376,23 +1067,159 @@ class InformIdentity:
                         or len({r[5] for r in group}) != 1
                         or len({vaps[r[0]]["radio"] for r in group}) != len(group)))):
                 bad.update(idx | observed)
-        models, clients = defaultdict(set), defaultdict(set)
+        # Network groups affiliated station rows by mld_mac. Require the whole
+        # driver group, with the same unique setup link in both snapshots.
+        primary = {}
+        if self.controller:
+            bad.update(uncertain)
+            for owner, group in keys.items():
+                if group[0][4] != 2:
+                    continue
+                setup = _setup_link(group, vaps, before, after)
+                if setup is not None:
+                    primary[owner] = setup
+                else:
+                    bad.update(r[0] for r in group)
+            # Withholding a VAP also withholds every MLD touching that VAP.
+            # Do not let a valid row on a different band imply a complete list.
+            pending = list(bad)
+            while pending:
+                for _, _, _, owner, role, _, _ in rows.get(pending.pop(), ()):
+                    if role == 2 and owner in primary:
+                        del primary[owner]
+                        for item in keys[owner]:
+                            if item[0] not in bad:
+                                bad.add(item[0])
+                                pending.append(item[0])
+        ingress6 = {}
+        observed6 = (_observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
+                                    devices, learned, claims6, ingress6) if claims6 is not None else {})
+        hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
+                                 l3_domains, devices, learned, ip_claims, cache, recent,
+                                 station_view=display_v6 is not None, ingress6=ingress6) if observe else {})
+        confirmed, active = {}, {}
+        if self.controller:
+            for (owner, _), ip in hints.items():
+                if owner not in primary:
+                    continue
+                selected = _mld_address(keys[owner], vaps, before, after, report.address_domains, ip,
+                                        neighbors, cache, prior_sources, self.confirmed_sources)
+                if selected is not None:
+                    active[owner] = selected
+                    confirmed[owner] = ip
+            for owner, setup in primary.items():
+                primary[owner] = _report_link(keys[owner], vaps, before, after, setup, active.get(owner))
+        self.incomplete_vaps = {vaps[i].get("name") for i in bad | uncertain}
+        configured = {h["mac"]: h["custom"]["product_model"]
+                      for h in report.get("fingerprints", {}).get("hosts", ())
+                      if h.get("custom", {}).get("product_model")}
+        models, manual, clients = defaultdict(set), defaultdict(set), defaultdict(set)
         for i, v in enumerate(vaps):
             if i in bad:
                 partial.add(v["radio"])
                 v.pop("sta_table", None)
                 v.pop("num_sta", None)
                 continue
-            for _, s, link, key, role, _, _ in rows.get(i, ()):
-                s["mac"] = key
+            if i in uncertain:
+                partial.add(v["radio"])
+                v.pop("num_sta", None)
+                valid = [r[1] for r in rows.get(i, ())]
+                if valid:
+                    v["sta_table"] = valid
+                else:
+                    v.pop("sta_table", None)
+            for _, s, link, key, role, group, _ in rows.get(i, ()):
+                records = after[_port(v)][3]
+                metrics = getattr(records, "metrics", {}).get(link)
+                if metrics is not None:
+                    for field in _COUNTERS:
+                        s.pop(field, None)
+                    s.update(metrics)
+                    for direction in ("rx", "tx"):
+                        packets, octets = direction + "_packets", direction + "_bytes"
+                        if s.get(octets) and s.get(packets) == 0:
+                            s.pop(packets)
+                        elif s.get(packets) and s.get(octets) == 0:
+                            s.pop(octets)
+                if self.controller:
+                    _controller_retries(s, link, before[_port(v)][1][3], records)
                 clients[v["radio"]].add(key)
+                if link in configured:
+                    manual[key].add(configured[link])
+                if role == 2:
+                    self.mld_links.add((v["name"], link))
+                    # A zero WEXT word on an MLO affiliate can coexist
+                    # with shared packet counters. It cannot establish CCK.
+                    for field in ("rx_rate", "tx_rate"):
+                        if s.get(field) == 1000:
+                            s.pop(field)
+                            s.pop("nss", None)
+                    if self.controller:
+                        s.update(is_mlo=True, mld_mac=key)
+                    else:
+                        s["mac"] = key
+                    s.update(essid=v["essid"], bssid=v["bssid"])
+                # Scope ordinary hosts independently of cross-link MLD identity.
+                # No raw global hint may escape when an AP has no L3 proof.
+                for field in ("ip", "ipv6", "hostname", "ip_hint", "uplink_ip"):
+                    s.pop(field, None)
+                dev = l3_domains.get(_port(v))
+                ips = neighbors.get((dev, key, 4), ())
+                v6 = neighbors.get((dev, key, 6), ())
+                proof = getattr(report, "model_addresses", {}).get((v["name"], link))
+                s.pop("device_name", None)  # Manual overrides are restored separately.
+                if proof and (role != 2 or link == key) and proof[2] == dev:
+                    try:
+                        src = str(ipaddress.ip_address(proof[1]))
+                    except ValueError:
+                        src = None
+                    if src in ips or src in v6:
+                        s["device_name"] = proof[0]
+                if role != 2 or not self.controller or link == key or (key not in raw and i == primary[key]):
+                    if len(ips) == 1:
+                        s["ip"] = ip = next(iter(ips))
+                        scoped_names = hostnames.get((dev, key, ip), ())
+                        if len(scoped_names) == 1:
+                            s["hostname"] = next(iter(scoped_names))
+                    elif not ips and key in confirmed:
+                        s["ip"] = confirmed[key]
+                    elif not self.controller and not ips and (key, v["name"]) in hints:
+                        s["uplink_ip"] = hints[key, v["name"]]
+                    elif not self.controller and not ips:
+                        hint = _cache_hint(cache.get((dev, key)), learned, group[2], key, v["name"], s.get("uptime"))
+                        if hint:
+                            s["ip_hint"] = hint
+                    candidates = display_v6.get((dev, key)) if display_v6 and role == 2 else None
+                    if candidates and _setup_link(keys[key], vaps, before, after) is not None:
+                        # Aging NDP is display-only and requires a complete
+                        # stable MLD plus a current forwarding entry on this VLAN.
+                        v6 = set(v6)
+                        for candidate in candidates:
+                            addr = _cache_hint(candidate, learned, group[2], key, v["name"], s.get("uptime"))
+                            if addr:
+                                v6.add(addr)
+                    if (dev, key) in observed6:
+                        v6 = set(v6) | observed6[dev, key]
+                    if v6:
+                        s["ipv6"] = sorted(v6)
                 if s.get("device_name"):
                     models[key].add(s["device_name"])
-                if role == 2 and link != key:
-                    # getHostHints() is keyed by link MAC only, not by the
-                    # association generation, bridge, or effective VLAN.
-                    for field in ("ip", "ipv6", "hostname"):
-                        s.pop(field, None)
+                if self.controller and "ipv6" in s:
+                    s["ipv6_addresses"] = s.pop("ipv6")
+        # Network sums these fields across all affiliated rows. Withhold an
+        # incomplete counter from the wire so a partial sum cannot look exact.
+        for key in primary:
+            group = keys[key]
+            # A sampled idle affiliate contributes zero. Do not manufacture
+            # a percentage for an entirely idle MLD.
+            if not any(s.get("tx_retries") or s.get("wifi_tx_attempts") for _, s, *_ in group):
+                for _, s, *_ in group:
+                    s.pop("tx_retries", None)
+                    s.pop("wifi_tx_attempts", None)
+            for field in (*_COUNTERS, "wifi_tx_attempts"):
+                if any(field not in station for _, station, *_ in group):
+                    for _, station, *_ in group:
+                        station.pop(field, None)
         if counts is not None:
             # Keep only the driver-verified physical links per VAP. These
             # counts do not identify or merge clients and remain valid when
@@ -410,21 +1237,49 @@ class InformIdentity:
             report.pop("num_sta", None)
         elif "num_sta" in report:
             report["num_sta"] = len(set().union(*clients.values()))
+        fingerprints = {}
         for key, group in keys.items():
-            names = models.get(key)
-            if not names:
-                continue
+            mlo = group[0][4] == 2
+            ssid, _, domain, network = group[0][5]
+            # Persist by verified owner and network, never by rotating affiliates.
+            section = ("mld_" + _digest((key, ssid, domain, network)) if mlo
+                       else "client_" + key.replace(":", ""))
+            override = getattr(report, "mld_models", {}).get(section) if mlo else None
+            if override is not None:
+                # An explicit discovery choice masks old per-link settings.
+                manual[key] = {override} if override else set()
+            if not self.controller and all(r[0] not in bad and r[0] not in uncertain for r in group):
+                setup = _setup_link(group, vaps, before, after) if mlo else group[0][0]
+                if setup is not None:
+                    # Reject an edit after reassociation, role or membership changes.
+                    stamps = []
+                    for i, _, link, *_ in group:
+                        p = _port(vaps[i])
+                        idx, _, cookie, records = after[p]
+                        stamps.append((p, link, idx, cookie, records[link], i == setup, configured.get(link)))
+                    revision = _digest((section, group[0][5], sorted(stamps), override))
+                    previous = next(iter(manual[key])) if len(manual[key]) == 1 else ""
+                    self.model_edits[key] = (section, revision, previous, len(manual[key]) > 1)
+            names = manual[key] or models[key]
             name = next(iter(names)) if len(names) == 1 else None
-            for i, station, *_ in group:
-                if i not in bad:
-                    if name is None:
-                        station.pop("device_name", None)
-                    else:
-                        station["device_name"] = name
-        if "fingerprints" in report:
-            report["fingerprints"]["hosts"] = [
-                {"mac": key, "custom": {"device_name": next(iter(ms)), "product_model": next(iter(ms))}}
-                for key, ms in sorted(models.items()) if len(ms) == 1]
-            if not report["fingerprints"]["hosts"]:
-                report.pop("fingerprints")
+            for i, station, link, *_ in group:
+                if i in bad:
+                    continue
+                if name and (manual[key] or not self.controller):
+                    station["device_name"] = name
+                    if not self.controller:
+                        station["model_source"] = "manual" if manual[key] else "mdns"
+                else:
+                    station.pop("device_name", None)
+                    station.pop("model_source", None)
+                if name and manual[key]:
+                    # Network looks up fingerprints by the affiliated MAC
+                    # before it groups links into a single client.
+                    fingerprints[link if self.controller else key] = name
+        if fingerprints:
+            report.setdefault("fingerprints", {"version": {"custom": "be14-1"}})["hosts"] = [
+                {"mac": addr, "custom": {"device_name": name, "product_model": name}}
+                for addr, name in sorted(fingerprints.items())]
+        else:
+            report.pop("fingerprints", None)
         return report

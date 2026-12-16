@@ -1,8 +1,7 @@
-diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
---- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2025-08-24 21:23:51.246002507 +0800
-+++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2025-08-25 22:02:07.254002094 +0800
-@@ -40,7 +40,8 @@
- #include "mtk_eth_reset.h"
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -43,7 +43,8 @@
+ #if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
  #include "mtk_hnat/nf_hnat_mtk.h"
  #endif
 -
@@ -11,7 +10,8 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  static int mtk_msg_level = -1;
  module_param_named(msg_level, mtk_msg_level, int, 0);
  MODULE_PARM_DESC(msg_level, "Message level (-1=defaults,0=none,...,16=all)");
-@@ -2489,11 +2490,13 @@
+@@ -2879,12 +2880,14 @@
+ 			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
  		}
  
 +		/* Per descriptor: a previous PPD packet must not redirect this one. */
@@ -29,8 +29,8 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  
  		if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
  			     !eth->netdev[mac]))
-@@ -2656,9 +2657,9 @@
- 			hw_lro_flush_stats_update(ring->ring_no, &trxd);
+@@ -3062,9 +3065,9 @@
+ 			mtk_eth_debugfs_hwlro_flush_stats_update(eth, ring->ring_no, &trxd);
  		}
  
 -		if (sent_ppd){

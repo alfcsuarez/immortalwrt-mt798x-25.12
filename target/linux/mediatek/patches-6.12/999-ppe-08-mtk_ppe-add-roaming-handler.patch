@@ -52,7 +52,7 @@ Link: https://github.com/cmonroe/target-mediatek/blob/smartrg-master/mediatek/pa
  #include <net/ip.h>
  #include <net/ip6_route.h>
  #include <net/netfilter/nf_flow_table.h>
-@@ -13,10 +14,24 @@
+@@ -13,9 +14,23 @@
  #include <net/netfilter/nf_conntrack_core.h>
  #include <net/netfilter/nf_conntrack_l4proto.h>
  #include <net/netfilter/nf_conntrack_tuple.h>
@@ -62,7 +62,7 @@ Link: https://github.com/cmonroe/target-mediatek/blob/smartrg-master/mediatek/pa
  
  static DEFINE_MUTEX(flowtable_lock);
  static LIST_HEAD(flowtables);
- 
++
 +#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
 +static struct workqueue_struct *flow_mac_cleanup_wq;
 +
@@ -73,14 +73,14 @@ Link: https://github.com/cmonroe/target-mediatek/blob/smartrg-master/mediatek/pa
 +	bool			found;
 +};
 +#endif
-+
+ 
  static void
  flow_offload_fill_dir(struct flow_offload *flow,
- 		      enum flow_offload_tuple_dir dir)
-@@ -372,6 +387,132 @@ void flow_offload_teardown_by_tuple(stru
+@@ -379,6 +394,132 @@
+ 	};
  }
  EXPORT_SYMBOL_GPL(flow_offload_teardown_by_tuple);
- 
++
 +#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
 +static void nf_flow_table_do_cleanup_mac(struct nf_flowtable *flowtable,
 +					 struct flow_offload *flow, void *data)
@@ -206,11 +206,10 @@ Link: https://github.com/cmonroe/target-mediatek/blob/smartrg-master/mediatek/pa
 +	.notifier_call = nf_flow_table_switchdev_event,
 +};
 +#endif
-+
+ 
  struct flow_offload_tuple_rhash *
  flow_offload_lookup(struct nf_flowtable *flow_table,
- 		    struct flow_offload_tuple *tuple)
-@@ -719,8 +860,26 @@ static int __init nf_flow_table_module_i
+@@ -841,8 +982,26 @@
  	if (ret)
  		goto out_bpf;
  
@@ -237,7 +236,7 @@ Link: https://github.com/cmonroe/target-mediatek/blob/smartrg-master/mediatek/pa
  out_bpf:
  	nf_flow_table_offload_exit();
  out_offload:
-@@ -730,6 +889,11 @@ out_offload:
+@@ -852,6 +1011,11 @@
  
  static void __exit nf_flow_table_module_exit(void)
  {
@@ -247,5 +246,5 @@ Link: https://github.com/cmonroe/target-mediatek/blob/smartrg-master/mediatek/pa
 +	destroy_workqueue(flow_mac_cleanup_wq);
 +#endif
  	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ 	rcu_barrier();
  	nf_flow_table_offload_exit();
- 	unregister_pernet_subsys(&nf_flow_table_net_ops);

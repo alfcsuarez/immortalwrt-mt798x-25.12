@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=41
+PKG_RELEASE:=63
 P4REV:=
 PKG_VERSION:=24.10.20261104
 PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-25.12/main/dl
@@ -336,7 +336,7 @@ BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
 
 define KernelPackage/mt_wifi7
 ifeq ($(BE14_IDENTITY),y)
-  PROVIDES:=be14-wext-identity-abi2 be14-wext-identity-abi2-lifetime
+  PROVIDES:=be14-wext-identity-abi2 be14-wext-identity-abi2-lifetime be14-wext-link-stats-v1
 endif
   CATEGORY:=MTK Properties
   TITLE:=MTK wifi7 AP driver

@@ -1,0 +1,6 @@
+--- a/iwinfo.c
++++ b/iwinfo.c
+@@ -903 +903,2 @@
+-		"wl"
++		"wl",
++		"mtk"

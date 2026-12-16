@@ -188,7 +188,7 @@ build_list_of_backup_overlay_files() {
 		local conffiles=$1.conffiles
 		local keepfiles=$1.keepfiles
 
-		list_conffiles | cut -f2 -d ' ' | sort -u > "$conffiles"
+		list_conffiles | awk '{ print $1 }' | sort -u > "$conffiles"
 
 		# backup files from /etc/sysupgrade.conf and /lib/upgrade/keep.d, but
 		# ignore those already controlled by opkg conffiles
@@ -423,6 +423,12 @@ elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 else
 	[ $TEST -eq 1 ] || rm -f "$CONF_TAR"
 	export SAVE_CONFIG=0
+fi
+
+# A dry run only has an archive to validate when -f supplied one.
+if [ "$SAVE_CONFIG" -eq 1 ] && { [ $TEST -eq 0 ] || [ -n "$CONF_IMAGE" ]; } &&
+   type platform_check_backup >/dev/null 2>&1; then
+	platform_check_backup "$IMAGE" "$CONF_TAR" || exit 1
 fi
 
 if [ $TEST -eq 1 ]; then

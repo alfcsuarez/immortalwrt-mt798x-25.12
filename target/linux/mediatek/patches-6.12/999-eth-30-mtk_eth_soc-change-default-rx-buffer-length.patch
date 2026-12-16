@@ -24,7 +24,7 @@ total CPU usage.
 
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
-@@ -609,6 +609,38 @@ static struct phylink_pcs *mtk_mac_selec
+@@ -615,6 +615,38 @@
  	return NULL;
  }
  
@@ -63,7 +63,7 @@ total CPU usage.
  static void mtk_mac_config(struct phylink_config *config, unsigned int mode,
  			   const struct phylink_link_state *state)
  {
-@@ -760,6 +792,7 @@ static void mtk_mac_config(struct phylin
+@@ -766,6 +798,7 @@
  	}
  
  	mac->interface = state->interface;
@@ -71,7 +71,7 @@ total CPU usage.
  
  	return;
  
-@@ -1430,8 +1463,8 @@ static void mtk_get_stats64(struct net_d
+@@ -1436,8 +1469,8 @@
  static inline int mtk_max_frag_size(int mtu)
  {
  	/* make sure buf_size will be at least MTK_MAX_RX_LENGTH */
@@ -82,7 +82,7 @@ total CPU usage.
  
  	return SKB_DATA_ALIGN(MTK_RX_HLEN + mtu) +
  		SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
-@@ -1442,7 +1475,7 @@ static inline int mtk_max_buf_size(int f
+@@ -1448,7 +1481,7 @@
  	int buf_size = frag_size - NET_SKB_PAD - NET_IP_ALIGN -
  		       SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
  
@@ -91,7 +91,7 @@ total CPU usage.
  
  	return buf_size;
  }
-@@ -4650,30 +4683,6 @@ static void mtk_dim_tx(struct work_struc
+@@ -4706,30 +4739,6 @@
  	dim->state = DIM_START_MEASURE;
  }
  
@@ -122,7 +122,7 @@ total CPU usage.
  static void mtk_hw_dump_reg(struct mtk_eth *eth, char *name, u32 offset, u32 range)
  {
  	u32 cur = offset;
-@@ -5202,15 +5211,9 @@ static int mtk_hw_init(struct mtk_eth *e
+@@ -5258,14 +5267,8 @@
  	 * invoked.
  	 */
  	for (i = 0; i < MTK_MAX_DEVS; i++) {
@@ -130,16 +130,15 @@ total CPU usage.
 -
  		if (!mtk_is_netsys_v3_or_greater(eth) && i == MTK_GMAC3_ID)
  			continue;
- 
+-
 -		if (dev)
 -			mtk_set_mcr_max_rx(netdev_priv(dev),
 -					   dev->mtu + MTK_RX_ETH_HLEN);
--
+ 
  		mtk_w32(eth, MAC_MCR_FORCE_LINK_DOWN, MTK_MAC_MCR(i));
  
- 		if (mtk_is_netsys_v3_or_greater(eth) && eth->soc->caps == MT7988_CAPS)
-@@ -6493,10 +6496,7 @@ static int mtk_add_mac(struct mtk_eth *e
- 	eth->netdev[id]->irq = eth->irq_fe[0];
+@@ -6571,10 +6574,7 @@
+ 	eth->netdev[id]->irq = eth->irq_fe[MTK_FE_IRQ_SHARED];
  	eth->netdev[id]->dev.of_node = np;
  
 -	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
@@ -152,14 +151,14 @@ total CPU usage.
  		mac->device_notifier.notifier_call = mtk_device_event;
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
-@@ -643,6 +643,10 @@
+@@ -638,6 +638,10 @@
+ #define XMAC_FORCE_RX_FC	BIT(5)
  #define XMAC_FORCE_TX_FC	BIT(4)
  #define XMAC_FORCE_LINK		BIT(0)
- 
++
 +/* XFI Mac RX configuration 2 registers */
 +#define MTK_XMAC_RX_CFG2(x)	(MTK_XMAC_MCR(x) + 0xd0)
 +#define MTK_XMAC_MAX_RX_MASK	GENMASK(13, 0)
-+
+ 
  /* XFI Mac count global control */
  #define MTK_XMAC_CNT_CTRL(x)	(MTK_XMAC_BASE(x) + 0x100)
- #define XMAC_GLB_CNTCLR		BIT(0)

@@ -133,4 +133,4 @@ Signed-off-by: Rex Lu <rex.lu@mediatek.com>
 +			u8 tid;
  		} mtk_wdma;
  		struct {
- 			union nf_inet_addr sip;
+ 			u8 h_source[ETH_ALEN];

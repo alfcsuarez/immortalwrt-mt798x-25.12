@@ -16,17 +16,19 @@ RADIO_CAPS2_OWE = 1 << 3
 RADIO_CAPS2_MLO = 1 << 10
 
 
-def wext_radio(ifname, band):
+def wext_radio(ifname, band, layouts=None):
     # Use the same read-only MTK ioctls as libiwinfo's mtk_get_htmode.
     # The cfg80211 compatibility interface can return HT20 for an EHT radio.
     if not isinstance(ifname, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", ifname):
         return None, None
 
     def query(sock, oid, value):
-        request = struct.pack("@16sPHH", ifname.encode(), value.buffer_info()[0],
-                              value.itemsize, oid).ljust(32, b"\0")
+        fmt = struct.Struct("@16sPHH")
+        request = bytearray(fmt.pack(ifname.encode(), value.buffer_info()[0],
+                                     value.itemsize, oid).ljust(32, b"\0"))
         try:
-            fcntl.ioctl(sock, 0x8BE1, request)  # RT_PRIV_IOCTL
+            if fcntl.ioctl(sock, 0x8BE1, request) != 0 or fmt.unpack_from(request)[2] != value.itemsize:
+                return None
         except OSError:
             return None
         return value[0]
@@ -39,6 +41,8 @@ def wext_radio(ifname, band):
         return None, None
     # BAND_WIDTH_8080 occupies two 80 MHz segments.
     width = {0: 20, 1: 40, 2: 80, 3: 160, 4: 10, 5: 5, 6: 160, 7: 320}.get(bw)
+    if layouts is not None and width is not None:
+        layouts[band] = "80+80" if bw == 6 else str(width)
     if not mask:
         return None, width
     # WMODE_* bits from the driver's per-band PhyMode.
@@ -55,16 +59,26 @@ def wext_radio(ifname, band):
 
 
 def parse_htmode(value):
+    if not isinstance(value, str):
+        return None, None
     if value == "NOHT":
         return "NOHT", 20
-    match = re.fullmatch(r"(EHT|HE|VHT|HT)(20|40|80|160|320)(\+80|_80|[+-]|-[12])?", value or "")
+    match = re.fullmatch(r"(EHT|HE|VHT|HT)(20|40|80|160|320)(\+80|_80|[+-]|-[12])?", value)
     if not match:
         return None, None
     family, width, suffix = match.groups()
-    return family, 160 if width == "80" and suffix in ("+80", "_80") else int(width)
+    if suffix:
+        if width == "80" and suffix in ("+80", "_80") and family != "HT":
+            return family, 160
+        if not ((width == "40" and suffix in ("+", "-")) or
+                (family == "EHT" and width == "320" and suffix in ("-1", "-2"))):
+            return None, None
+    if (family == "HT" and width not in ("20", "40")) or (width == "320" and family != "EHT"):
+        return None, None
+    return family, int(width)
 
 
-def radio_mode(row):
+def radio_mode(row, layouts=None):
     applied, configured_width = parse_htmode(row.get("applied_htmode"))
     live, live_width = parse_htmode(row.get("live_htmode"))
     if row.get("radio") == "6e":
@@ -74,15 +88,22 @@ def radio_mode(row):
             live, live_width = None, None
     if not row.get("up"):
         return applied, configured_width, None
-    if live and live == applied:
+    band = row["radio"]
+    def remember_live():
+        if live and live != "NOHT" and layouts is not None:
+            layouts[band] = "80+80" if row["live_htmode"].endswith(("+80", "_80")) else str(live_width)
+
+    if live and live == applied and live != "NOHT":
+        remember_live()
         return live, configured_width, live_width
-    mode, width = wext_radio(row.get("ifname"), row["radio"])
+    mode, width = wext_radio(row.get("ifname"), band, layouts)
     # Some WEXT builds expose the cfg80211 HT20 placeholder on every band.
     if (live, live_width) == ("HT", 20) and applied in ("VHT", "HE", "EHT"):
         live, live_width = None, None
     family = mode or live or applied
-    if width is None and live == family:
+    if width is None and live == family and live != "NOHT":
         width = live_width
+        remember_live()
     return family, configured_width, width
 
 
@@ -132,6 +153,11 @@ def interface_counters(ifnames):
     return counters
 
 
+class WirelessReport(dict):
+    # Collection details are local attributes, never keys in an inform.
+    pass
+
+
 def wireless_report(snapshot, learned, surveys=None):
     aps = sorted(snapshot["aps"], key=lambda ap: ap["name"])
     counters = interface_counters({ap["name"] for ap in aps})
@@ -145,10 +171,11 @@ def wireless_report(snapshot, learned, surveys=None):
             incomplete.add(ap["radio"])
 
     radios, stats, vaps = [], [], []
-    widths = {}
+    manual_models = {}
+    widths, layouts, model_addresses = {}, {}, {}
     for band in ("ng", "na", "6e"):
         row = snapshot["radios"][band]
-        mode, configured_width, widths[band] = radio_mode(row)
+        mode, configured_width, widths[band] = radio_mode(row, layouts)
         radio = {k: row[k] for k in ("name", "radio", "channel", "tx_power", "up") if k in row}
         if mode is not None:
             # This is a complete bitmap; missing mode is not a negative MLO observation.
@@ -187,37 +214,44 @@ def wireless_report(snapshot, learned, surveys=None):
             entry["sta_table"] = []
             for station in ap["sta_table"] or []:  # lua-cjson represents an empty array as {}.
                 station = station.copy()
-                station.pop("model_source", None)
-                # Network retains each direction separately. Only update its
-                # balance inputs together, from the same association sample.
-                if not (station.get("rx_rate") and station.get("tx_rate")):
-                    station.pop("rx_rate", None)
-                    station.pop("tx_rate", None)
-                model = station.get("device_name")
-                if model:
-                    # Network indexes the AP station's hostname for its client list.
-                    # Keep the actual host name alongside an independently known model.
-                    host = station.get("hostname")
-                    if not host:
-                        station["hostname"] = model
-                    elif model.casefold() not in host.casefold():
-                        station["hostname"] = f"{host} ({model})"
+                source = station.pop("model_source", None)
+                proof, iface = station.pop("model_address", None), station.pop("model_interface", None)
+                if source == "manual" and station.get("device_name"):
+                    manual_models[station["mac"]] = station["device_name"]
+                elif source == "mdns":
+                    model = station.pop("device_name", None)
+                    if model and isinstance(proof, str) and isinstance(iface, str):
+                        model_addresses[ap["name"], station["mac"]] = (model, proof, iface)
+                # Keep each real sample on its own VAP. An absent direction
+                # must neither erase the other measurement nor supply a zero.
+                for field in ("rx_rate", "tx_rate"):
+                    value = station.get(field)
+                    if type(value) is not int or not 0 < value <= 0x7fffffff:
+                        station.pop(field, None)
+                if "rx_rate" not in station or "tx_rate" not in station:
+                    station.pop("nss", None)
+                # getHostHints is global. Models can still use it internally;
+                # neither the raw LuCI fallback nor an inform may publish its L3.
+                for field in ("ip", "ipv6", "hostname", "ip_hint", "uplink_ip", "rx_rate_issue", "tx_rate_issue",
+                              "rx_width_layout", "tx_width_layout",
+                              "rx_width_mhz", "tx_width_mhz"):
+                    station.pop(field, None)
                 entry["sta_table"].append(station)
             entry["num_sta"] = len(entry["sta_table"])
         entry.update((k, v) for k, v in counters.get(ap["name"], {}).items() if k != "tx_collisions")
         vaps.append(entry)
-    report = dict(radio_table=radios, radio_table_stats=stats, vap_table=vaps)
-    # Network consumes identification separately from the VAP's association row.
-    # Publish only advertised or explicitly configured models.
-    models = {}
-    for ap in vaps:
-        for sta in ap.get("sta_table", []):
-            if sta.get("device_name"):
-                models[sta["mac"]] = sta["device_name"]
-    if models:
+    report = WirelessReport(radio_table=radios, radio_table_stats=stats, vap_table=vaps)
+    report.radio_width_layouts = layouts
+    report.model_addresses = model_addresses
+    report.mld_models = snapshot.get("mld_models") or {}
+    report.address_domains = {(a["name"], a.get("bssid")): (a["address_network"], a["address_device"])
+                              for a in aps if a.get("address_network") and a.get("address_device")}
+    # Network treats a custom fingerprint as an administrator override.
+    # DNS-SD models are display hints in LuCI. A model is never a hostname.
+    if manual_models:
         report["fingerprints"] = {"hosts": [
             {"mac": mac, "custom": {"device_name": model, "product_model": model}}
-            for mac, model in sorted(models.items())], "version": {"custom": "be14-1"}}
+            for mac, model in sorted(manual_models.items())], "version": {"custom": "be14-1"}}
     if not incomplete:
         report["num_sta"] = len(set().union(*clients.values()))
     if surveys is not None:

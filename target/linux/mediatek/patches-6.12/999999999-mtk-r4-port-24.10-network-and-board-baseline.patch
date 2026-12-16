@@ -220,16 +220,10 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  	/* SFP2 cage (LAN) */
  	sfp2: sfp2 {
-@@ -32,13 +21,23 @@
- 		tx-fault-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
+@@ -33,12 +22,17 @@
  		rate-select0-gpios = <&pio 3 GPIO_ACTIVE_LOW>;
  		maximum-power-milliwatt = <3000>;
-+		warm-boot-recovery;
  	};
-+};
-+
-+&sfp1 {
-+	warm-boot-recovery;
 +};
 +
 +&mtk_npu {
@@ -244,7 +238,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  };
  
  &pca9545 {
-@@ -48,29 +47,3 @@
+@@ -48,29 +42,3 @@
  		reg = <2>;
  	};
  };
@@ -9394,17 +9388,18 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
 -	mtk_eth_debugfs_init(eth);
  
  	/* we run 2 devices on the same DMA ring so we need a dummy device
- 	 * for NAPI to work
-@@ -7730,26 +7131,32 @@
+ 	 * for NAPI to work. Allocate it before registering the netdevs so a
+@@ -7734,26 +7135,32 @@
  	eth->dummy_dev = alloc_netdev_dummy(0);
  	if (!eth->dummy_dev) {
  		err = -ENOMEM;
 -		dev_err(eth->dev, "failed to allocated dummy device\n");
-+		dev_err(eth->dev, "failed to allocate dummy device\n");
 -		goto err_unreg_netdev;
-+		goto err_deinit_ppe;
- 	}
+-	}
 -	strcpy(eth->dummy_dev->name, "mtk_eth");
++		dev_err(eth->dev, "failed to allocate dummy device\n");
++		goto err_deinit_ppe;
++	}
 +	eth->dummy_dev->threaded = 1;
 +	strscpy(eth->dummy_dev->name, "mtk_eth", IFNAMSIZ);
 +
@@ -9433,59 +9428,15 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  #if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
  	/* Keep PPE feedback available to WED with every MAC down. */
-@@ -7772,49 +7175,44 @@
--		} else
--			netif_info(eth, probe, eth->netdev[i],
--				   "mediatek frame engine at 0x%08lx, irq %d\n",
+@@ -7772,49 +7179,44 @@
+ 		} else
+ 			netif_info(eth, probe, eth->netdev[i],
+ 				   "mediatek frame engine at 0x%08lx, irq %d\n",
 -				   eth->netdev[i]->base_addr, eth->irq_fe[MTK_FE_IRQ_SHARED]);
 -	}
 -
 -	eth->rx_buf_len = MTK_MAX_RX_LENGTH;
 -
--	platform_set_drvdata(pdev, eth);
--#if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
--	err = mtk_eth_netdevice_event_init(eth);
--	if (err)
--		goto err_unreg_netdev;
--#endif
--	schedule_delayed_work(&eth->reset.monitor_work,
--			      MTK_DMA_MONITOR_TIMEOUT);
--
--	mtk_gso_skb_copy_head = mtk_skb_copy_head;
--	mtk_ip_frag_skb_copy_head = mtk_skb_copy_head;
--
--	return 0;
--
--err_unreg_netdev:
--	mtk_quiesce_work(eth);
--	mtk_unreg_dev(eth);
--#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
--err_deinit_ppe:
--#endif
--	mtk_quiesce_work(eth);
--#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
--	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
--		mtk_ppe_stop(eth->ppe[i]);
--#endif
--	if (eth->dummy_dev) {
--		mtk_napi_del(eth);
--		free_netdev(eth->dummy_dev);
--	}
--#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
--	mtk_ppe_deinit(eth);
--#endif
--	mtk_release_all_muxes(eth);
--	mtk_mdio_cleanup(eth);
--err_free_dev:
--	mtk_quiesce_work(eth);
--	mtk_free_dev(eth);
--err_deinit_hw:
--	mtk_hw_deinit(eth);
--err_wed_exit:
--	mtk_wed_exit();
-+		} else
-+			netif_info(eth, probe, eth->netdev[i],
-+				   "mediatek frame engine at 0x%08lx, irq %d\n",
 +				   eth->netdev[i]->base_addr, eth->irq_fe[0]);
 +	}
 +
@@ -9500,34 +9451,55 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
 +		mtk_eth_netdevice_event_deinit(eth);
 +		goto err_unreg_netdev;
 +	}
-+	platform_set_drvdata(pdev, eth);
-+	schedule_delayed_work(&eth->reset.monitor_work,
-+			      MTK_DMA_MONITOR_TIMEOUT);
-+
-+	return 0;
-+
-+err_unreg_netdev:
-+	mtk_unreg_dev(eth);
-+#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+ 	platform_set_drvdata(pdev, eth);
+-#if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+-	err = mtk_eth_netdevice_event_init(eth);
+-	if (err)
+-		goto err_unreg_netdev;
+-#endif
+ 	schedule_delayed_work(&eth->reset.monitor_work,
+ 			      MTK_DMA_MONITOR_TIMEOUT);
+ 
+-	mtk_gso_skb_copy_head = mtk_skb_copy_head;
+-	mtk_ip_frag_skb_copy_head = mtk_skb_copy_head;
+-
+ 	return 0;
+ 
+ err_unreg_netdev:
+-	mtk_quiesce_work(eth);
+ 	mtk_unreg_dev(eth);
+ #if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+-err_deinit_ppe:
+-#endif
+-	mtk_quiesce_work(eth);
+-#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
 +	cancel_work_sync(&eth->pending_work);
-+	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
-+		mtk_ppe_stop(eth->ppe[i]);
-+#endif
+ 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+ 		mtk_ppe_stop(eth->ppe[i]);
+ #endif
+-	if (eth->dummy_dev) {
+-		mtk_napi_del(eth);
+-		free_netdev(eth->dummy_dev);
+-	}
+-#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
 +	mtk_napi_del(eth);
 +	free_netdev(eth->dummy_dev);
 +err_deinit_ppe:
-+	mtk_ppe_deinit(eth);
-+	mtk_release_all_muxes(eth);
-+	mtk_mdio_cleanup(eth);
-+err_free_dev:
+ 	mtk_ppe_deinit(eth);
+-#endif
+ 	mtk_release_all_muxes(eth);
+ 	mtk_mdio_cleanup(eth);
+ err_free_dev:
+-	mtk_quiesce_work(eth);
 +	mtk_unregister_notifier(eth);
-+	mtk_free_dev(eth);
+ 	mtk_free_dev(eth);
+-err_deinit_hw:
 +	if (eth->esw_base)
 +		iounmap(eth->esw_base);
-+	mtk_hw_deinit(eth);
-+err_wed_exit:
-+	mtk_wed_exit();
-@@ -7819,49 +7225,43 @@
+ 	mtk_hw_deinit(eth);
+ err_wed_exit:
+ 	mtk_wed_exit();
+@@ -7827,49 +7229,43 @@
  static void mtk_remove(struct platform_device *pdev)
  {
  	struct mtk_eth *eth = platform_get_drvdata(pdev);
@@ -9599,7 +9571,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  static const struct mtk_soc_data mt2701_data = {
  	.reg_map = &mtk_reg_map,
-@@ -7872,14 +7272,14 @@
+@@ -7880,14 +7276,14 @@
  	.version = 1,
  	.rss_num = 0,
  	.tx = {
@@ -9616,7 +9588,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		.dma_l4_valid = RX_DMA_L4_VALID,
  		.dma_size = MTK_DMA_SIZE(512),
  		.dma_max_len = MTK_TX_DMA_BUF_LEN,
-@@ -7900,14 +7300,14 @@
+@@ -7908,14 +7304,14 @@
  	.foe_entry_size = MTK_FOE_ENTRY_V1_SIZE,
  	.rss_num = 0,
  	.tx = {
@@ -9633,7 +9605,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		.dma_l4_valid = RX_DMA_L4_VALID,
  		.dma_size = MTK_DMA_SIZE(512),
  		.dma_max_len = MTK_TX_DMA_BUF_LEN,
-@@ -7930,14 +7330,14 @@
+@@ -7938,14 +7334,14 @@
  	.foe_entry_size = MTK_FOE_ENTRY_V1_SIZE,
  	.rss_num = 0,
  	.tx = {
@@ -9650,7 +9622,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		.dma_l4_valid = RX_DMA_L4_VALID,
  		.dma_size = MTK_DMA_SIZE(512),
  		.dma_max_len = MTK_TX_DMA_BUF_LEN,
-@@ -7959,16 +7359,16 @@
+@@ -7967,16 +7363,16 @@
  	.disable_pll_modes = true,
  	.rss_num = 0,
  	.tx = {
@@ -9670,7 +9642,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		.dma_max_len = MTK_TX_DMA_BUF_LEN,
  		.dma_len_offset = 16,
  	},
-@@ -7985,16 +7385,16 @@
+@@ -7993,16 +7389,16 @@
  	.version = 1,
  	.rss_num = 0,
  	.tx = {
@@ -9690,7 +9662,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		.dma_max_len = MTK_TX_DMA_BUF_LEN,
  		.dma_len_offset = 16,
  	},
-@@ -8015,18 +7415,18 @@
+@@ -8023,18 +7419,18 @@
  	.foe_entry_size = MTK_FOE_ENTRY_V2_SIZE,
  	.rss_num = 4,
  	.tx = {
@@ -9712,7 +9684,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	},
  };
  
-@@ -8045,18 +7445,18 @@
+@@ -8053,18 +7449,18 @@
  	.foe_entry_size = MTK_FOE_ENTRY_V2_SIZE,
  	.rss_num = 4,
  	.tx = {
@@ -9735,7 +9707,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	},
  };
  
-@@ -8068,21 +7468,21 @@
+@@ -8076,21 +7472,21 @@
  	.required_clks = MT7987_CLKS_BITMAP,
  	.required_pctl = false,
  	.version = 3,
@@ -9760,7 +9732,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		.dma_l4_valid = RX_DMA_L4_VALID_V2,
  		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
  		.dma_len_offset = 8,
-@@ -8105,18 +7505,18 @@
+@@ -8113,18 +7509,18 @@
  	.foe_entry_size = MTK_FOE_ENTRY_V3_SIZE,
  	.rss_num = 4,
  	.tx = {
@@ -9783,7 +9755,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	},
  };
  
-@@ -8129,17 +7529,17 @@
+@@ -8137,17 +7533,17 @@
  	.version = 1,
  	.rss_num = 0,
  	.tx = {
@@ -9804,7 +9776,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	},
  };
  
-@@ -8160,7 +7560,7 @@
+@@ -8168,7 +7564,7 @@
  
  static struct platform_driver mtk_driver = {
  	.probe = mtk_probe,
@@ -16642,7 +16614,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  static void hnat_qos_toggle_usage(void)
  {
-@@ -3561,6 +2582,72 @@
+@@ -3553,6 +2574,72 @@
  	return single_open(file, hnat_qos_toggle_read, file->private_data);
  }
  
@@ -16715,7 +16687,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  static ssize_t hnat_qos_toggle_write(struct file *file, const char __user *buffer,
  				     size_t count, loff_t *data)
  {
-@@ -3581,6 +2668,7 @@
+@@ -3573,6 +2660,7 @@
  		qos_toggle = 0;
  		qos_dl_toggle = 0;
  		qos_ul_toggle = 0;
@@ -16723,7 +16695,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	} else if (buf[0] == '1') {
  		p_buf = buf;
  		p_token = strsep(&p_buf, " \t");
-@@ -3610,10 +2698,11 @@
+@@ -3602,10 +2690,11 @@
  		qos_toggle = 1;
  	} else if (buf[0] == '2') {
  		pr_info("Per-port-per-queue mode is going to be enabled!\n");
@@ -16736,7 +16708,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	} else if (buf[0] == '3') {
  		hnat_qos_toggle_usage();
  	} else {
-@@ -3632,99 +2721,9 @@
+@@ -3624,99 +2713,9 @@
  	.release = single_release,
  };
  
@@ -16837,7 +16809,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  	return 0;
  }
-@@ -3746,13 +2745,6 @@
+@@ -3738,13 +2737,6 @@
  	u32 hv1 = 0, hv2 = 0, hv3 = 0, hash = 0;
  
  	switch (entry->bfib1.pkt_type) {
@@ -16851,7 +16823,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	case IPV4_HNAPT:
  	case IPV4_HNAT:
  	case IPV4_DSLITE:
-@@ -3786,6 +2778,31 @@
+@@ -3778,6 +2770,31 @@
  	return hash;
  }
  
@@ -16883,7 +16855,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  static void hnat_static_entry_help(void)
  {
  	pr_info("-------------------- Usage --------------------\n");
-@@ -3833,8 +2850,7 @@
+@@ -3825,8 +2842,7 @@
  				       size_t count, loff_t *data)
  {
  	struct foe_entry *foe, entry = { 0 };
@@ -16893,7 +16865,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	int len = count, hash, coll = 0;
  	u32 ppe_id = 0;
  #if defined(CONFIG_MEDIATEK_NETSYS_V3)
-@@ -3849,17 +2865,17 @@
+@@ -3841,17 +2857,17 @@
  
  	buf[len] = '\0';
  
@@ -16915,7 +16887,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  			&entry.ipv4_hnapt.sip,
  			&entry.ipv4_hnapt.dip,
  			&entry.ipv4_hnapt.sport,
-@@ -3885,9 +2901,9 @@
+@@ -3877,9 +2893,9 @@
  		entry.ipv4_hnapt.cdrt_id = cdrt_id;
  #else
  		if (sscanf(buf,
@@ -16927,7 +16899,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  			&entry.ipv4_hnapt.sip,
  			&entry.ipv4_hnapt.dip,
  			&entry.ipv4_hnapt.sport,
-@@ -3905,12 +2921,12 @@
+@@ -3897,12 +2913,12 @@
  			return -EFAULT;
  		}
  #endif
@@ -16943,7 +16915,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  			&entry.ipv6_5t_route.ipv6_sip0,
  			&entry.ipv6_5t_route.ipv6_sip1,
  			&entry.ipv6_5t_route.ipv6_sip2,
-@@ -3938,9 +2954,9 @@
+@@ -3930,9 +2946,9 @@
  		entry.ipv6_5t_route.cdrt_id = cdrt_id;
  #else
  		if (sscanf(buf,
@@ -16955,7 +16927,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  			&entry.ipv6_5t_route.ipv6_sip0,
  			&entry.ipv6_5t_route.ipv6_sip1,
  			&entry.ipv6_5t_route.ipv6_sip2,
-@@ -3960,31 +2976,6 @@
+@@ -3952,31 +2968,6 @@
  			return -EFAULT;
  		}
  #endif
@@ -16987,7 +16959,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	} else {
  		pr_info("Unknown packet type!\n");
  		return -EFAULT;
-@@ -3993,39 +2984,41 @@
+@@ -3985,39 +2976,41 @@
  
  	hnat_parse_mac(smac_str, smac);
  	hnat_parse_mac(dmac_str, dmac);
@@ -17047,7 +17019,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		hash++;
  		coll++;
  		foe = &hnat_priv->foe_table_cpu[ppe_id][hash];
-@@ -4033,7 +3026,9 @@
+@@ -4025,7 +3018,9 @@
  
  	/* We must ensure all info has been updated before set to hw */
  	wmb();
@@ -17058,7 +17030,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  	debug_level = 7;
  	entry_detail(ppe_id, hash);
-@@ -4049,235 +3044,15 @@
+@@ -4041,235 +3036,15 @@
  	.release = single_release,
  };
  
@@ -17298,7 +17270,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		return -EINVAL;
  
  	if (index < 0 || index >= h->foe_etry_num) {
-@@ -4285,7 +3060,10 @@
+@@ -4277,7 +3052,10 @@
  		return -EINVAL;
  	}
  
@@ -17310,7 +17282,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	entry = hnat_priv->foe_table_cpu[ppe_id] + index;
  
  	if (!acct)
-@@ -4360,6 +3138,28 @@
+@@ -4352,6 +3130,28 @@
  	dump_register(CAH_RDATA),
  };
  
@@ -17339,7 +17311,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  int hnat_init_debugfs(struct mtk_hnat *h)
  {
  	int ret = 0;
-@@ -4379,6 +3179,7 @@
+@@ -4371,6 +3171,7 @@
  	for (i = 0; i < CFG_PPE_NUM; i++) {
  		h->regset[i] = kzalloc(sizeof(*h->regset[i]), GFP_KERNEL);
  		if (!h->regset[i]) {
@@ -17347,7 +17319,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  			ret = -ENOMEM;
  			goto err1;
  		}
-@@ -4391,68 +3192,44 @@
+@@ -4383,68 +3184,44 @@
  			ret = -ENOMEM;
  			goto err1;
  		}
@@ -17431,7 +17403,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  	for (i = 0; i < hnat_priv->data->num_of_sch; i++) {
  		ret = snprintf(name, sizeof(name), "qdma_sch%ld", i);
-@@ -4468,8 +3245,7 @@
+@@ -4460,8 +3237,7 @@
  		}
  		debugfs_create_symlink(name, root, name_symlink);
  	}
@@ -17441,7 +17413,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		ret = snprintf(name, sizeof(name), "qdma_txq%ld", i);
  		if (ret != strlen(name)) {
  			ret = -ENOMEM;
-@@ -4480,7 +3256,7 @@
+@@ -4472,7 +3248,7 @@
  		if (ret != strlen(name_symlink)) {
  			ret = -ENOMEM;
  			goto err1;
@@ -17450,7 +17422,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		debugfs_create_symlink(name, root, name_symlink);
  	}
  
-@@ -4501,6 +3277,8 @@
+@@ -4493,6 +3269,8 @@
  	debugfs_remove_recursive(h->root);
  	h->root = NULL;
  
@@ -25939,994 +25911,6 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  	return 0;
  }
 -
---- /dev/null
-+++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
-@@ -0,0 +1,923 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/* TOPS multicast uses the public MTK client/table ABI. MDB membership is
-+ * learned in process context; packet binding only consumes a verified cache.
-+ */
-+#include <linux/etherdevice.h>
-+#include <linux/if_bridge.h>
-+#include <linux/inet.h>
-+#include <linux/inetdevice.h>
-+#include <linux/ktime.h>
-+#include <linux/mutex.h>
-+#include <linux/netlink.h>
-+#include <linux/rcupdate.h>
-+#include <linux/rtnetlink.h>
-+#include <linux/slab.h>
-+#include <linux/sizes.h>
-+#include <linux/workqueue.h>
-+#include <net/addrconf.h>
-+#include <net/ip.h>
-+#include <net/netfilter/nf_conntrack.h>
-+#include <net/sock.h>
-+#include <net/switchdev.h>
-+#include "hnat.h"
-+#include "hnat_npu_mcast.h"
-+
-+#define NPU_MC_GROUPS 64
-+#define NPU_MC_MEMBERS 64
-+#define NPU_MC_CLIENTS 10
-+#define NPU_MC_INVALID 0xff
-+#define NPU_MC_TAG 30
-+#define NPU_MC_PORT 10 /* Public MT7988 PSE TDMA destination. */
-+#define NPU_MC_LOST 0
-+#define NPU_MC_RETRY (HZ / 5 + 1)
-+
-+struct npu_mc_group {
-+	__be16 proto;
-+	union { __be32 ip; struct in6_addr ip6; } dst;
-+	u32 bridge;
-+	u32 member[NPU_MC_MEMBERS];
-+	u32 generation;
-+	unsigned long retry_at;
-+	u16 vid;
-+	u8 npu_index;
-+	bool used, unsupported, dirty, ready;
-+};
-+
-+struct npu_mc_ctx {
-+	struct mtk_hnat *h;
-+	const struct npu_hnat_mcast_ops *ops;
-+	struct socket *sock;
-+	u8 *receive_buffer;
-+	struct workqueue_struct *queue;
-+	struct delayed_work work;
-+	struct notifier_block netdev_nb, switchdev_nb;
-+	struct npu_mc_group groups[NPU_MC_GROUPS];
-+	u8 *lease[MAX_PPE_NUM];
-+	u32 lease_count[NPU_MC_GROUPS], lease_total;
-+	u32 slots, ppes, sequence;
-+	unsigned long flags;
-+	unsigned long refresh_at, dump_deadline;
-+	bool stopping, paused, dumping, overflow;
-+};
-+
-+static DEFINE_MUTEX(npu_mc_admin);
-+static struct npu_mc_ctx __rcu *npu_mc_active;
-+
-+static bool npu_mc_entry(const struct foe_entry *entry)
-+{
-+	if (entry->bfib1.state != BIND)
-+		return false;
-+	if (IS_IPV4_HNAPT(entry) || IS_IPV4_HNAT(entry))
-+		return entry->ipv4_hnapt.tops_entry == NPU_MC_TAG;
-+	if (IS_IPV6_5T_ROUTE(entry))
-+		return entry->ipv6_5t_route.tops_entry == NPU_MC_TAG;
-+	return false;
-+}
-+
-+/* The owner ledger is retired through the normal deletion path. Split scans
-+ * into bounded critical sections; no MCU callback runs under entry_lock.
-+ */
-+static void npu_mc_invalidate(struct npu_mc_ctx *ctx, int group)
-+{
-+	u32 ppe, slot, batch;
-+	u64 start;
-+
-+	spin_lock_bh(&ctx->h->entry_lock);
-+	if (!(group < 0 ? ctx->lease_total : ctx->lease_count[group])) {
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+		return;
-+	}
-+	spin_unlock_bh(&ctx->h->entry_lock);
-+	for (ppe = 0; ppe < ctx->ppes; ppe++) {
-+		for (slot = 0; slot < ctx->slots;) {
-+			spin_lock_bh(&ctx->h->entry_lock);
-+			start = ktime_get_ns();
-+			for (batch = 0; slot < ctx->slots && batch < 64; slot++, batch++) {
-+				u8 owner = ctx->lease[ppe][slot];
-+
-+				if (owner == NPU_MC_INVALID || (group >= 0 && owner != group))
-+					continue;
-+				ctx->lease[ppe][slot] = NPU_MC_INVALID;
-+				ctx->lease_count[owner]--;
-+				ctx->lease_total--;
-+				if (ctx->h->foe_table_cpu[ppe] &&
-+				    npu_mc_entry(&ctx->h->foe_table_cpu[ppe][slot]))
-+					entry_delete(ppe, slot);
-+				if (ktime_get_ns() - start >= 2000000) {
-+					slot++;
-+					break;
-+				}
-+			}
-+			spin_unlock_bh(&ctx->h->entry_lock);
-+			cond_resched();
-+		}
-+	}
-+}
-+
-+static void npu_mc_dirty(struct npu_mc_group *g)
-+{
-+	g->ready = false;
-+	g->dirty = true;
-+	g->generation++;
-+}
-+
-+static bool npu_mc_address_equal(const struct npu_mc_group *a,
-+				 const struct npu_mc_group *b)
-+{
-+	return a->proto == b->proto &&
-+		!memcmp(&a->dst, &b->dst, sizeof(a->dst));
-+}
-+
-+static struct npu_mc_group *npu_mc_find(struct npu_mc_ctx *ctx,
-+				      const struct npu_mc_group *key, bool create)
-+{
-+	struct npu_mc_group *free = NULL;
-+	u32 i;
-+
-+	for (i = 0; i < NPU_MC_GROUPS; i++) {
-+		struct npu_mc_group *g = &ctx->groups[i];
-+
-+		if (!g->used) {
-+			if (!free)
-+				free = g;
-+			continue;
-+		}
-+		if (g->bridge == key->bridge && g->vid == key->vid &&
-+		    npu_mc_address_equal(g, key))
-+			return g;
-+	}
-+	if (!create)
-+		return NULL;
-+	if (!free) {
-+		ctx->overflow = true;
-+		return NULL;
-+	}
-+	*free = *key;
-+	free->used = true;
-+	free->npu_index = NPU_MC_INVALID;
-+	npu_mc_dirty(free);
-+	for (i = 0; i < NPU_MC_GROUPS; i++)
-+		if (ctx->groups[i].used && npu_mc_address_equal(&ctx->groups[i], key))
-+			npu_mc_dirty(&ctx->groups[i]);
-+	return free;
-+}
-+
-+static int npu_mc_mdb(struct npu_mc_ctx *ctx, struct nlmsghdr *nlh,
-+			 const struct br_port_msg *bpm, struct nlattr *info)
-+{
-+	struct npu_mc_group key = {}, *g;
-+	struct br_mdb_entry entry;
-+	struct nlattr *attr;
-+	int remaining, member = -1, free = -1;
-+	bool unsupported = false;
-+	u32 i;
-+
-+	if (nla_len(info) < sizeof(entry))
-+		return -EINVAL;
-+	memcpy(&entry, nla_data(info), sizeof(entry));
-+	if (entry.addr.proto != htons(ETH_P_IP) && entry.addr.proto != htons(ETH_P_IPV6))
-+		return 0;
-+	key.proto = entry.addr.proto;
-+	key.bridge = bpm->ifindex;
-+	key.vid = entry.vid;
-+	if (key.proto == htons(ETH_P_IP)) {
-+		key.dst.ip = entry.addr.u.ip4;
-+		if (!ipv4_is_multicast(key.dst.ip) || ipv4_is_local_multicast(key.dst.ip))
-+			return 0;
-+	} else {
-+		key.dst.ip6 = entry.addr.u.ip6;
-+		if (!ipv6_addr_is_multicast(&key.dst.ip6) ||
-+		    ipv6_addr_is_ll_all_nodes(&key.dst.ip6) ||
-+		    (key.dst.ip6.s6_addr[1] & 0xf) <= 2)
-+			return 0;
-+	}
-+	/* This firmware ABI cannot express source-filter exceptions or a CPU
-+	 * listener. Keep the complete group in software in those cases.
-+	 */
-+	unsupported = entry.vid || entry.ifindex == bpm->ifindex ||
-+		(entry.flags & MDB_FLAGS_BLOCKED);
-+	nla_for_each_attr(attr, (void *)((u8 *)nla_data(info) + NLA_ALIGN(sizeof(entry))),
-+			  nla_len(info) - NLA_ALIGN(sizeof(entry)), remaining) {
-+		if (nla_type(attr) == MDBA_MDB_EATTR_SOURCE ||
-+		    (nla_type(attr) == MDBA_MDB_EATTR_SRC_LIST && nla_len(attr)))
-+			unsupported = true;
-+		if (nla_type(attr) == MDBA_MDB_EATTR_GROUP_MODE &&
-+		    (nla_len(attr) != 1 || nla_get_u8(attr) != MCAST_EXCLUDE))
-+			unsupported = true;
-+	}
-+	if (remaining)
-+		return -EINVAL;
-+	spin_lock_bh(&ctx->h->entry_lock);
-+	g = npu_mc_find(ctx, &key, nlh->nlmsg_type == RTM_NEWMDB);
-+	if (!g)
-+		goto unlock;
-+	for (i = 0; i < NPU_MC_MEMBERS; i++) {
-+		if (g->member[i] == entry.ifindex)
-+			member = i;
-+		if (!g->member[i] && free < 0)
-+			free = i;
-+	}
-+	if (unsupported)
-+		g->unsupported = true;
-+	if (nlh->nlmsg_type == RTM_NEWMDB) {
-+		if (member < 0 && free >= 0)
-+			g->member[free] = entry.ifindex;
-+		else if (member < 0)
-+			ctx->overflow = true;
-+	} else if (!unsupported && member >= 0) {
-+		g->member[member] = 0;
-+	}
-+	npu_mc_dirty(g);
-+unlock:
-+	spin_unlock_bh(&ctx->h->entry_lock);
-+	return 0;
-+}
-+
-+static int npu_mc_message(struct npu_mc_ctx *ctx, struct nlmsghdr *nlh)
-+{
-+	struct br_port_msg *bpm;
-+	struct nlattr *mdb, *group, *info;
-+	int rem1, rem2, ret;
-+
-+	/* Old dump fragments must not repopulate a newer membership epoch. */
-+	if (nlh->nlmsg_seq && nlh->nlmsg_seq != ctx->sequence)
-+		return 0;
-+	if (nlh->nlmsg_type == NLMSG_OVERRUN)
-+		return -ENOBUFS;
-+	if (nlh->nlmsg_type == RTM_NEWLINK || nlh->nlmsg_type == RTM_DELLINK) {
-+		u32 i;
-+
-+		spin_lock_bh(&ctx->h->entry_lock);
-+		for (i = 0; i < NPU_MC_GROUPS; i++)
-+			if (ctx->groups[i].used)
-+				npu_mc_dirty(&ctx->groups[i]);
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+		return 0;
-+	}
-+	if (nlh->nlmsg_type == NLMSG_DONE && nlh->nlmsg_seq == ctx->sequence) {
-+		if (nlh->nlmsg_flags & NLM_F_DUMP_INTR)
-+			return -EAGAIN;
-+		if (nlmsg_len(nlh) >= sizeof(int)) {
-+			int error;
-+
-+			memcpy(&error, nlmsg_data(nlh), sizeof(error));
-+			if (error)
-+				return error;
-+		}
-+		WRITE_ONCE(ctx->dumping, false);
-+		return 0;
-+	}
-+	if (nlh->nlmsg_type == NLMSG_ERROR) {
-+		if (nlmsg_len(nlh) < sizeof(struct nlmsgerr))
-+			return -EINVAL;
-+		return ((struct nlmsgerr *)nlmsg_data(nlh))->error;
-+	}
-+	if (nlh->nlmsg_type != RTM_NEWMDB && nlh->nlmsg_type != RTM_DELMDB)
-+		return 0;
-+	if (nlmsg_len(nlh) < sizeof(*bpm))
-+		return -EINVAL;
-+	bpm = nlmsg_data(nlh);
-+	/* Router-port replication is not represented by a plain MDB member.
-+	 * A router notification forces a fresh snapshot and software forwarding.
-+	 */
-+	info = nlmsg_find_attr(nlh, sizeof(*bpm), MDBA_ROUTER);
-+	if (info && nla_len(info)) {
-+		u32 i;
-+
-+		spin_lock_bh(&ctx->h->entry_lock);
-+		ctx->overflow = true;
-+		for (i = 0; i < NPU_MC_GROUPS; i++)
-+			if (ctx->groups[i].used)
-+				npu_mc_dirty(&ctx->groups[i]);
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+	}
-+	mdb = nlmsg_find_attr(nlh, sizeof(*bpm), MDBA_MDB);
-+	if (!mdb)
-+		return 0;
-+	nla_for_each_nested(group, mdb, rem1) {
-+		if (nla_type(group) != MDBA_MDB_ENTRY)
-+			continue;
-+		nla_for_each_nested(info, group, rem2) {
-+			if (nla_type(info) != MDBA_MDB_ENTRY_INFO)
-+				continue;
-+			ret = npu_mc_mdb(ctx, nlh, bpm, info);
-+			if (ret)
-+				return ret;
-+		}
-+		if (rem2)
-+			return -EINVAL;
-+	}
-+	return rem1 ? -EINVAL : 0;
-+}
-+
-+/* Use recvmsg so netlink can release receive accounting and continue a
-+ * multipart dump. Dequeuing sk_receive_queue directly truncates large dumps.
-+ */
-+static void npu_mc_receive(struct npu_mc_ctx *ctx)
-+{
-+	struct sockaddr_nl addr;
-+	struct nlmsghdr *nlh;
-+	struct kvec iov = { .iov_base = ctx->receive_buffer, .iov_len = SZ_32K };
-+	int remaining, len, budget = 64;
-+
-+	while (budget--) {
-+		struct msghdr msg = { .msg_name = &addr, .msg_namelen = sizeof(addr) };
-+
-+		len = kernel_recvmsg(ctx->sock, &msg, &iov, 1, SZ_32K, MSG_DONTWAIT);
-+		if (len == -EAGAIN || len == -EWOULDBLOCK)
-+			break;
-+		if (len <= 0 || (msg.msg_flags & MSG_TRUNC)) {
-+			set_bit(NPU_MC_LOST, &ctx->flags);
-+			break;
-+		}
-+		if (msg.msg_namelen < sizeof(addr) || addr.nl_pid)
-+			continue;
-+		nlmsg_for_each_msg(nlh, (void *)ctx->receive_buffer, len, remaining)
-+			if (npu_mc_message(ctx, nlh))
-+				set_bit(NPU_MC_LOST, &ctx->flags);
-+		if (remaining)
-+			set_bit(NPU_MC_LOST, &ctx->flags);
-+	}
-+}
-+
-+static int npu_mc_dump(struct npu_mc_ctx *ctx)
-+{
-+	struct {
-+		struct nlmsghdr nlh;
-+		struct br_port_msg bpm;
-+	} request = {
-+		.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct br_port_msg)),
-+		.nlh.nlmsg_type = RTM_GETMDB,
-+		.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
-+		.bpm.family = AF_BRIDGE,
-+	};
-+	struct sockaddr_nl addr = { .nl_family = AF_NETLINK };
-+	struct msghdr msg = { .msg_name = &addr, .msg_namelen = sizeof(addr) };
-+	struct kvec iov = { .iov_base = &request, .iov_len = sizeof(request) };
-+	int ret;
-+
-+	request.nlh.nlmsg_seq = ++ctx->sequence;
-+	WRITE_ONCE(ctx->dumping, true);
-+	ctx->dump_deadline = jiffies + 5 * HZ;
-+	ret = kernel_sendmsg(ctx->sock, &msg, &iov, 1, sizeof(request));
-+	if (ret != sizeof(request)) {
-+		WRITE_ONCE(ctx->dumping, false);
-+		return ret < 0 ? ret : -EIO;
-+	}
-+	return 0;
-+}
-+
-+static void npu_mc_data_ready(struct sock *sk)
-+{
-+	struct npu_mc_ctx *ctx;
-+
-+	rcu_read_lock();
-+	ctx = rcu_dereference_sk_user_data(sk);
-+	if (ctx && !READ_ONCE(ctx->stopping) && !READ_ONCE(ctx->paused))
-+		mod_delayed_work(ctx->queue, &ctx->work, 0);
-+	rcu_read_unlock();
-+}
-+
-+static void npu_mc_error(struct sock *sk)
-+{
-+	struct npu_mc_ctx *ctx;
-+
-+	rcu_read_lock();
-+	ctx = rcu_dereference_sk_user_data(sk);
-+	if (ctx && !READ_ONCE(ctx->stopping) && !READ_ONCE(ctx->paused)) {
-+		set_bit(NPU_MC_LOST, &ctx->flags);
-+		mod_delayed_work(ctx->queue, &ctx->work, 0);
-+	}
-+	rcu_read_unlock();
-+}
-+
-+static bool npu_mc_conflict(struct npu_mc_ctx *ctx, u32 index)
-+{
-+	u32 i;
-+
-+	for (i = 0; i < NPU_MC_GROUPS; i++)
-+		if (i != index && ctx->groups[i].used &&
-+		    npu_mc_address_equal(&ctx->groups[i], &ctx->groups[index]))
-+			return true;
-+	return false;
-+}
-+
-+static void npu_mc_program(struct npu_mc_ctx *ctx, u32 index)
-+{
-+	struct mcast_offload_info clients[NPU_MC_CLIENTS] = {};
-+	struct npu_mc_group snapshot;
-+	struct net_device *dev, *master;
-+	u32 i, n = 0, new_index = NPU_MC_INVALID;
-+	bool usable;
-+	bool members = false;
-+	int ret = 0;
-+
-+	spin_lock_bh(&ctx->h->entry_lock);
-+	snapshot = ctx->groups[index];
-+	usable = !ctx->paused && !ctx->overflow && !ctx->dumping &&
-+		!snapshot.unsupported && !npu_mc_conflict(ctx, index);
-+	ctx->groups[index].ready = false;
-+	ctx->groups[index].dirty = false;
-+	spin_unlock_bh(&ctx->h->entry_lock);
-+	npu_mc_invalidate(ctx, index);
-+	for (i = 0; i < NPU_MC_MEMBERS; i++)
-+		members |= snapshot.member[i] != 0;
-+	if (snapshot.npu_index != NPU_MC_INVALID) {
-+		ret = ctx->ops->group_delete(snapshot.npu_index);
-+		if (ret && ret != -ENOENT) {
-+			new_index = snapshot.npu_index;
-+			goto publish;
-+		}
-+		ret = 0;
-+	}
-+	if (!usable || !ctx->ops->ready())
-+		goto publish;
-+	for (i = 0; i < NPU_MC_MEMBERS; i++) {
-+		struct mcast_offload_info *info;
-+
-+		if (!snapshot.member[i])
-+			continue;
-+		if (n == NPU_MC_CLIENTS) {
-+			ret = -ENOSPC;
-+			break;
-+		}
-+		dev = dev_get_by_index(&init_net, snapshot.member[i]);
-+		if (!dev) {
-+			ret = -ENODEV;
-+			break;
-+		}
-+		rcu_read_lock();
-+		master = netdev_master_upper_dev_get_rcu(dev);
-+		usable = master && master->ifindex == snapshot.bridge &&
-+			netif_is_bridge_master(master) && netif_running(dev);
-+		rcu_read_unlock();
-+		info = &clients[n];
-+		ret = usable ? ctx->ops->resolve_client(dev, info) : -ENODEV;
-+		dev_put(dev);
-+		if (ret)
-+			break;
-+		info->is_ipv6 = snapshot.proto == htons(ETH_P_IPV6);
-+		if (info->is_ipv6) {
-+			info->dst.ipv6 = snapshot.dst.ip6;
-+			ipv6_eth_mc_map(&snapshot.dst.ip6, info->daddr);
-+		} else {
-+			info->dst.ip = snapshot.dst.ip;
-+			ip_eth_mc_map(snapshot.dst.ip, info->daddr);
-+		}
-+		n++;
-+	}
-+	if (ret || !n)
-+		goto publish;
-+	for (i = 0; i < n; i++) {
-+		clients[i].npu_grp_idx = NPU_MC_INVALID;
-+		ret = ctx->ops->npu_mcast_client_insert(&clients[i]);
-+		/* A failed insertion can retain an empty table if firmware
-+		 * cleanup also failed. Preserve that ownership for retry.
-+		 */
-+		if (clients[i].npu_grp_idx < NPU_MC_GROUPS)
-+			new_index = clients[i].npu_grp_idx;
-+		if (ret == -EEXIST)
-+			ret = 0;
-+		if (ret && ret != -EEXIST)
-+			break;
-+		if (clients[i].npu_grp_idx >= NPU_MC_GROUPS) {
-+			ret = -ERANGE;
-+			break;
-+		}
-+		new_index = clients[i].npu_grp_idx;
-+	}
-+	if (ret && new_index != NPU_MC_INVALID) {
-+		/* Keep an index whose firmware deletion failed for the next retry. */
-+		if (!ctx->ops->group_delete(new_index))
-+			new_index = NPU_MC_INVALID;
-+	}
-+publish:
-+	spin_lock_bh(&ctx->h->entry_lock);
-+	/* Even a stale generation must retain ownership of a newly allocated
-+	 * firmware slot, so the next pass can delete it before rebuilding.
-+	 */
-+	ctx->groups[index].npu_index = new_index;
-+	if (ctx->groups[index].generation == snapshot.generation && !ctx->paused) {
-+		ctx->groups[index].ready = !ret && new_index != NPU_MC_INVALID;
-+		if (ret) {
-+			ctx->groups[index].dirty = true;
-+			ctx->groups[index].retry_at = jiffies + HZ;
-+		}
-+		if (!members && !snapshot.unsupported && !ret) {
-+			ctx->groups[index].used = false;
-+			for (i = 0; i < NPU_MC_GROUPS; i++)
-+				if (ctx->groups[i].used &&
-+				    npu_mc_address_equal(&ctx->groups[i], &snapshot))
-+					npu_mc_dirty(&ctx->groups[i]);
-+		}
-+	} else {
-+		ctx->groups[index].dirty = true;
-+	}
-+	spin_unlock_bh(&ctx->h->entry_lock);
-+}
-+
-+static void npu_mc_work(struct work_struct *work)
-+{
-+	struct npu_mc_ctx *ctx = container_of(to_delayed_work(work), struct npu_mc_ctx, work);
-+	u32 i;
-+	bool dirty;
-+	int ret;
-+
-+	if (READ_ONCE(ctx->stopping) || READ_ONCE(ctx->paused))
-+		return;
-+	npu_mc_receive(ctx);
-+	if (READ_ONCE(ctx->dumping) && time_after_eq(jiffies, ctx->dump_deadline))
-+		set_bit(NPU_MC_LOST, &ctx->flags);
-+	if (time_after_eq(jiffies, ctx->refresh_at) && !READ_ONCE(ctx->dumping)) {
-+		bool refresh = READ_ONCE(ctx->overflow);
-+
-+		spin_lock_bh(&ctx->h->entry_lock);
-+		for (i = 0; i < NPU_MC_GROUPS; i++)
-+			refresh |= ctx->groups[i].used && ctx->groups[i].unsupported;
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+		if (refresh)
-+			set_bit(NPU_MC_LOST, &ctx->flags);
-+		ctx->refresh_at = jiffies + 30 * HZ;
-+	}
-+	if (test_and_clear_bit(NPU_MC_LOST, &ctx->flags)) {
-+		spin_lock_bh(&ctx->h->entry_lock);
-+		for (i = 0; i < NPU_MC_GROUPS; i++)
-+			ctx->groups[i].ready = false;
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+		npu_mc_invalidate(ctx, -1);
-+		/* Never forget a live firmware group on a failed delete: it could
-+		 * otherwise be reused with stale destinations after the new dump.
-+		 */
-+		for (i = 0; i < NPU_MC_GROUPS; i++) {
-+			if (!ctx->groups[i].used || ctx->groups[i].npu_index == NPU_MC_INVALID)
-+				continue;
-+			ret = ctx->ops->group_delete(ctx->groups[i].npu_index);
-+			if (ret && ret != -ENOENT) {
-+				set_bit(NPU_MC_LOST, &ctx->flags);
-+				goto requeue;
-+			}
-+			ctx->groups[i].npu_index = NPU_MC_INVALID;
-+		}
-+		spin_lock_bh(&ctx->h->entry_lock);
-+		memset(ctx->groups, 0, sizeof(ctx->groups));
-+		ctx->overflow = false;
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+		if (npu_mc_dump(ctx))
-+			set_bit(NPU_MC_LOST, &ctx->flags);
-+	}
-+	if (!READ_ONCE(ctx->paused) && !READ_ONCE(ctx->dumping) && ctx->ops->ready()) {
-+		for (i = 0; i < NPU_MC_GROUPS; i++) {
-+			spin_lock_bh(&ctx->h->entry_lock);
-+				dirty = ctx->groups[i].used && ctx->groups[i].dirty &&
-+					time_after_eq(jiffies, ctx->groups[i].retry_at);
-+			spin_unlock_bh(&ctx->h->entry_lock);
-+			if (dirty)
-+				npu_mc_program(ctx, i);
-+		}
-+	}
-+requeue:
-+	if (!READ_ONCE(ctx->stopping) && !READ_ONCE(ctx->paused))
-+		mod_delayed_work(ctx->queue, &ctx->work, NPU_MC_RETRY);
-+}
-+
-+static int npu_mc_netdev(struct notifier_block *nb, unsigned long event, void *ptr)
-+{
-+	struct npu_mc_ctx *ctx = container_of(nb, struct npu_mc_ctx, netdev_nb);
-+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
-+	u32 i, member;
-+	bool remove = event == NETDEV_UNREGISTER;
-+
-+	if (dev_net(dev) != &init_net)
-+		return NOTIFY_DONE;
-+	if (event == NETDEV_CHANGEUPPER) {
-+		const struct netdev_notifier_changeupper_info *info = ptr;
-+
-+		remove = !info->linking;
-+	}
-+	if (event != NETDEV_DOWN && event != NETDEV_UNREGISTER &&
-+	    event != NETDEV_CHANGEUPPER && event != NETDEV_UP && event != NETDEV_CHANGE)
-+		return NOTIFY_DONE;
-+	spin_lock_bh(&ctx->h->entry_lock);
-+	for (i = 0; i < NPU_MC_GROUPS; i++) {
-+		struct npu_mc_group *g = &ctx->groups[i];
-+
-+		if (!g->used)
-+			continue;
-+		if (remove)
-+			for (member = 0; member < NPU_MC_MEMBERS; member++)
-+				if (g->bridge == dev->ifindex || g->member[member] == dev->ifindex)
-+					g->member[member] = 0;
-+		npu_mc_dirty(g);
-+	}
-+	spin_unlock_bh(&ctx->h->entry_lock);
-+	mod_delayed_work(ctx->queue, &ctx->work, 0);
-+	return NOTIFY_DONE;
-+}
-+
-+static int npu_mc_switchdev(struct notifier_block *nb, unsigned long event, void *ptr)
-+{
-+	struct npu_mc_ctx *ctx = container_of(nb, struct npu_mc_ctx, switchdev_nb);
-+	const struct switchdev_notifier_port_attr_info *info = ptr;
-+	u32 i;
-+
-+	if (event != SWITCHDEV_PORT_ATTR_SET || !info->attr)
-+		return NOTIFY_DONE;
-+	if (info->attr->id != SWITCHDEV_ATTR_ID_PORT_STP_STATE &&
-+	    info->attr->id != SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING &&
-+	    info->attr->id != SWITCHDEV_ATTR_ID_BRIDGE_MC_DISABLED)
-+		return NOTIFY_DONE;
-+	spin_lock_bh(&ctx->h->entry_lock);
-+	for (i = 0; i < NPU_MC_GROUPS; i++)
-+		if (ctx->groups[i].used)
-+			npu_mc_dirty(&ctx->groups[i]);
-+	spin_unlock_bh(&ctx->h->entry_lock);
-+	mod_delayed_work(ctx->queue, &ctx->work, 0);
-+	/* Observe the bridge event without claiming to implement its switch. */
-+	return NOTIFY_DONE;
-+}
-+
-+int mtk_npu_hnat_mcast_ops_register(const struct npu_hnat_mcast_ops *ops)
-+{
-+	struct sockaddr_nl addr = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_MDB | BIT(RTNLGRP_LINK - 1) };
-+	struct npu_mc_ctx *ctx;
-+	u32 i;
-+	int ret = -ENODEV;
-+
-+	if (!ops || !ops->npu_mcast_client_insert || !ops->group_delete ||
-+	    !ops->resolve_client || !ops->ready)
-+		return -EINVAL;
-+	mutex_lock(&npu_mc_admin);
-+	if (rcu_access_pointer(npu_mc_active)) {
-+		ret = -EBUSY;
-+		goto unlock;
-+	}
-+	if (!hnat_priv || hnat_priv->data->version != MTK_HNAT_V3)
-+		goto unlock;
-+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-+	if (!ctx) {
-+		ret = -ENOMEM;
-+		goto unlock;
-+	}
-+	ctx->receive_buffer = kmalloc(SZ_32K, GFP_KERNEL);
-+	if (!ctx->receive_buffer) {
-+		ret = -ENOMEM;
-+		goto free;
-+	}
-+	ctx->h = hnat_priv;
-+	ctx->ops = ops;
-+	ctx->refresh_at = jiffies + 30 * HZ;
-+	ctx->slots = ctx->h->foe_etry_num;
-+	ctx->ppes = min_t(u32, ctx->h->ppe_num, MAX_PPE_NUM);
-+	if (!ctx->slots || !ctx->ppes) {
-+		ret = -ENODEV;
-+		goto free;
-+	}
-+	for (i = 0; i < ctx->ppes; i++) {
-+		ctx->lease[i] = kmalloc(ctx->slots, GFP_KERNEL);
-+		if (!ctx->lease[i]) {
-+			ret = -ENOMEM;
-+			goto free;
-+		}
-+		memset(ctx->lease[i], NPU_MC_INVALID, ctx->slots);
-+	}
-+	INIT_DELAYED_WORK(&ctx->work, npu_mc_work);
-+	ctx->queue = alloc_ordered_workqueue("hnat_npu_mcast", WQ_MEM_RECLAIM);
-+	if (!ctx->queue) {
-+		ret = -ENOMEM;
-+		goto free;
-+	}
-+	ret = sock_create_kern(&init_net, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, &ctx->sock);
-+	if (ret)
-+		goto queue;
-+	rcu_assign_sk_user_data(ctx->sock->sk, ctx);
-+	ctx->sock->sk->sk_data_ready = npu_mc_data_ready;
-+	ctx->sock->sk->sk_error_report = npu_mc_error;
-+	ret = kernel_bind(ctx->sock, (struct sockaddr *)&addr, sizeof(addr));
-+	if (ret)
-+		goto socket;
-+	ctx->netdev_nb.notifier_call = npu_mc_netdev;
-+	ret = register_netdevice_notifier(&ctx->netdev_nb);
-+	if (ret)
-+		goto socket;
-+	ctx->switchdev_nb.notifier_call = npu_mc_switchdev;
-+	ret = register_switchdev_blocking_notifier(&ctx->switchdev_nb);
-+	if (ret) {
-+		unregister_netdevice_notifier(&ctx->netdev_nb);
-+		goto socket;
-+	}
-+	set_bit(NPU_MC_LOST, &ctx->flags);
-+	rcu_assign_pointer(npu_mc_active, ctx);
-+	mod_delayed_work(ctx->queue, &ctx->work, 0);
-+	mutex_unlock(&npu_mc_admin);
-+	return 0;
-+socket:
-+	WRITE_ONCE(ctx->stopping, true);
-+	rcu_assign_sk_user_data(ctx->sock->sk, NULL);
-+	synchronize_rcu();
-+	cancel_delayed_work_sync(&ctx->work);
-+	sock_release(ctx->sock);
-+queue:
-+	destroy_workqueue(ctx->queue);
-+free:
-+	for (i = 0; i < MAX_PPE_NUM; i++)
-+		kfree(ctx->lease[i]);
-+	kfree(ctx->receive_buffer);
-+	kfree(ctx);
-+unlock:
-+	mutex_unlock(&npu_mc_admin);
-+	return ret;
-+}
-+EXPORT_SYMBOL_GPL(mtk_npu_hnat_mcast_ops_register);
-+
-+static void npu_mc_stop(struct npu_mc_ctx *ctx)
-+{
-+	u32 i;
-+
-+	WRITE_ONCE(ctx->stopping, true);
-+	rcu_assign_pointer(npu_mc_active, NULL);
-+	rcu_assign_sk_user_data(ctx->sock->sk, NULL);
-+	unregister_switchdev_blocking_notifier(&ctx->switchdev_nb);
-+	unregister_netdevice_notifier(&ctx->netdev_nb);
-+	synchronize_rcu();
-+	cancel_delayed_work_sync(&ctx->work);
-+	sock_release(ctx->sock);
-+	npu_mc_invalidate(ctx, -1);
-+	for (i = 0; i < NPU_MC_GROUPS; i++)
-+		if (ctx->groups[i].used && ctx->groups[i].npu_index != NPU_MC_INVALID)
-+			ctx->ops->group_delete(ctx->groups[i].npu_index);
-+	destroy_workqueue(ctx->queue);
-+	for (i = 0; i < MAX_PPE_NUM; i++)
-+		kfree(ctx->lease[i]);
-+	kfree(ctx->receive_buffer);
-+	kfree(ctx);
-+}
-+
-+int mtk_npu_hnat_mcast_ops_unregister(const struct npu_hnat_mcast_ops *ops)
-+{
-+	struct npu_mc_ctx *ctx;
-+	int ret = 0;
-+
-+	mutex_lock(&npu_mc_admin);
-+	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
-+	if (ctx && ctx->ops == ops)
-+		npu_mc_stop(ctx);
-+	else if (ctx)
-+		ret = -EINVAL;
-+	mutex_unlock(&npu_mc_admin);
-+	return ret;
-+}
-+EXPORT_SYMBOL_GPL(mtk_npu_hnat_mcast_ops_unregister);
-+
-+void hnat_npu_mcast_remove(struct mtk_hnat *h)
-+{
-+	struct npu_mc_ctx *ctx;
-+
-+	mutex_lock(&npu_mc_admin);
-+	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
-+	if (ctx && ctx->h == h)
-+		npu_mc_stop(ctx);
-+	mutex_unlock(&npu_mc_admin);
-+}
-+
-+void hnat_npu_mcast_pause(const struct npu_hnat_mcast_ops *ops)
-+{
-+	struct npu_mc_ctx *ctx;
-+	u32 i;
-+
-+	mutex_lock(&npu_mc_admin);
-+	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
-+	if (ctx && ctx->ops == ops) {
-+		WRITE_ONCE(ctx->paused, true);
-+		cancel_delayed_work_sync(&ctx->work);
-+		spin_lock_bh(&ctx->h->entry_lock);
-+		for (i = 0; i < NPU_MC_GROUPS; i++) {
-+			npu_mc_dirty(&ctx->groups[i]);
-+			ctx->groups[i].npu_index = NPU_MC_INVALID;
-+		}
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+		npu_mc_invalidate(ctx, -1);
-+	}
-+	mutex_unlock(&npu_mc_admin);
-+}
-+EXPORT_SYMBOL_GPL(hnat_npu_mcast_pause);
-+
-+void hnat_npu_mcast_resume(const struct npu_hnat_mcast_ops *ops)
-+{
-+	struct npu_mc_ctx *ctx;
-+
-+	mutex_lock(&npu_mc_admin);
-+	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
-+	if (ctx && ctx->ops == ops) {
-+		WRITE_ONCE(ctx->paused, false);
-+		mod_delayed_work(ctx->queue, &ctx->work, 0);
-+	}
-+	mutex_unlock(&npu_mc_admin);
-+}
-+EXPORT_SYMBOL_GPL(hnat_npu_mcast_resume);
-+
-+bool hnat_npu_mcast_active(void)
-+{
-+	return rcu_access_pointer(npu_mc_active) != NULL;
-+}
-+
-+/* entry_lock serializes cache validation and the caller's BIND publication. */
-+int hnat_npu_mcast_prepare(struct sk_buff *skb, const struct net_device *out,
-+			 struct foe_entry *entry, u32 ppe, u32 slot)
-+{
-+	struct npu_mc_group key = {}, *g;
-+	struct npu_mc_ctx *ctx;
-+	struct net_device *br;
-+	u32 j;
-+	int ret = -EOPNOTSUPP;
-+
-+	lockdep_assert_held(&hnat_priv->entry_lock);
-+	rcu_read_lock();
-+	ctx = rcu_dereference(npu_mc_active);
-+	if (!ctx || READ_ONCE(ctx->paused) || ctx->overflow || READ_ONCE(ctx->dumping) ||
-+	    dev_net(out) != &init_net || ppe >= ctx->ppes || slot >= ctx->slots)
-+		goto unlock;
-+	br = netdev_master_upper_dev_get_rcu((struct net_device *)out);
-+	if (!br || !netif_is_bridge_master(br) || br_vlan_enabled(br) ||
-+	    skb_vlan_tag_present(skb) || eth_type_vlan(skb->protocol))
-+		goto unlock;
-+	key.bridge = br->ifindex;
-+	if (IS_IPV4_HNAPT(entry) || IS_IPV4_HNAT(entry)) {
-+		key.proto = htons(ETH_P_IP);
-+		key.dst.ip = htonl(entry->ipv4_hnapt.dip);
-+	} else if (IS_IPV6_5T_ROUTE(entry)) {
-+		key.proto = htons(ETH_P_IPV6);
-+		key.dst.ip6.s6_addr32[0] = htonl(entry->ipv6_5t_route.ipv6_dip0);
-+		key.dst.ip6.s6_addr32[1] = htonl(entry->ipv6_5t_route.ipv6_dip1);
-+		key.dst.ip6.s6_addr32[2] = htonl(entry->ipv6_5t_route.ipv6_dip2);
-+		key.dst.ip6.s6_addr32[3] = htonl(entry->ipv6_5t_route.ipv6_dip3);
-+	} else {
-+		goto unlock;
-+	}
-+	g = npu_mc_find(ctx, &key, false);
-+	if (!g || !g->ready)
-+		goto unlock;
-+	/* The firmware group is shared by all sources. Decline a sender which
-+	 * is itself a listener: per-ingress split horizon needs a separate ABI.
-+	 */
-+	for (j = 0; j < NPU_MC_MEMBERS; j++)
-+		if (g->member[j] && g->member[j] == skb->skb_iif)
-+			goto unlock;
-+	if (!skb->skb_iif || skb->skb_iif == br->ifindex)
-+		goto unlock;
-+	if (key.proto == htons(ETH_P_IP)) {
-+		entry->ipv4_hnapt.iblk2.dp = NPU_MC_PORT;
-+		entry->ipv4_hnapt.iblk2.mcast = 0;
-+		entry->ipv4_hnapt.iblk2.fqos = 0;
-+		entry->ipv4_hnapt.tport_id = 0;
-+		entry->ipv4_hnapt.tops_entry = NPU_MC_TAG;
-+		entry->ipv4_hnapt.etype = key.proto;
-+	} else {
-+		entry->ipv6_5t_route.iblk2.dp = NPU_MC_PORT;
-+		entry->ipv6_5t_route.iblk2.mcast = 0;
-+		entry->ipv6_5t_route.iblk2.fqos = 0;
-+		entry->ipv6_5t_route.tport_id = 0;
-+		entry->ipv6_5t_route.tops_entry = NPU_MC_TAG;
-+		entry->ipv6_5t_route.etype = key.proto;
-+	}
-+	entry->bfib1.vlan_layer = 0;
-+	entry->bfib1.vpm = 0;
-+	if (ctx->lease[ppe][slot] != g - ctx->groups) {
-+		u8 old = ctx->lease[ppe][slot];
-+
-+		if (old != NPU_MC_INVALID)
-+			ctx->lease_count[old]--;
-+		else
-+			ctx->lease_total++;
-+		ctx->lease[ppe][slot] = g - ctx->groups;
-+		ctx->lease_count[g - ctx->groups]++;
-+	}
-+	ret = 0;
-+unlock:
-+	rcu_read_unlock();
-+	return ret;
-+}
-+
-+void hnat_notify_mcast_sw_path(int index)
-+{
-+	struct npu_mc_ctx *ctx;
-+	u32 i;
-+
-+	rcu_read_lock();
-+	ctx = rcu_dereference(npu_mc_active);
-+	if (ctx) {
-+		spin_lock_bh(&ctx->h->entry_lock);
-+		for (i = 0; i < NPU_MC_GROUPS; i++)
-+			if (ctx->groups[i].npu_index == index)
-+				npu_mc_dirty(&ctx->groups[i]);
-+		spin_unlock_bh(&ctx->h->entry_lock);
-+		mod_delayed_work(ctx->queue, &ctx->work, 0);
-+	}
-+	rcu_read_unlock();
-+}
-+EXPORT_SYMBOL_GPL(hnat_notify_mcast_sw_path);
-+
-+void hnat_notify_mcast_hw_path(int index)
-+{
-+	hnat_notify_mcast_sw_path(index);
-+}
-+EXPORT_SYMBOL_GPL(hnat_notify_mcast_hw_path);
---- /dev/null
-+++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.h
-@@ -0,0 +1,59 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef _HNAT_NPU_MCAST_H
-+#define _HNAT_NPU_MCAST_H
-+
-+#include <linux/if_ether.h>
-+#include <linux/in6.h>
-+#include <linux/errno.h>
-+
-+struct mtk_hnat;
-+struct net_device;
-+struct sk_buff;
-+struct foe_entry;
-+
-+/* Shared with the public MTK NPU multicast adapter. No device pointers are
-+ * retained in firmware parameters. Destination IDs are firmware ABI values.
-+ */
-+struct mcast_offload_info {
-+	union { __be32 ip; struct in6_addr ipv6; } dst;
-+	union { __be32 ip; struct in6_addr ipv6; } src;
-+	u32 dest;
-+	u8 daddr[ETH_ALEN];
-+	u8 pqid;
-+	u8 dsa_port;
-+	bool is_ipv6;
-+	bool m2u_en;
-+	u32 npu_grp_idx;
-+};
-+
-+struct npu_hnat_mcast_ops {
-+	int (*npu_mcast_client_insert)(struct mcast_offload_info *info);
-+	int (*npu_mcast_client_delete)(struct mcast_offload_info *info);
-+	int (*npu_mcast_client_update)(struct mcast_offload_info *info);
-+	int (*group_delete)(u8 index);
-+	int (*resolve_client)(struct net_device *dev, struct mcast_offload_info *info);
-+	bool (*ready)(void);
-+};
-+
-+#if IS_ENABLED(CONFIG_MEDIATEK_NETSYS_V3)
-+int mtk_npu_hnat_mcast_ops_register(const struct npu_hnat_mcast_ops *ops);
-+int mtk_npu_hnat_mcast_ops_unregister(const struct npu_hnat_mcast_ops *ops);
-+void hnat_npu_mcast_pause(const struct npu_hnat_mcast_ops *ops);
-+void hnat_npu_mcast_resume(const struct npu_hnat_mcast_ops *ops);
-+void hnat_npu_mcast_remove(struct mtk_hnat *h);
-+bool hnat_npu_mcast_active(void);
-+int hnat_npu_mcast_prepare(struct sk_buff *skb, const struct net_device *out,
-+			 struct foe_entry *entry, u32 ppe, u32 slot);
-+void hnat_notify_mcast_sw_path(int index);
-+void hnat_notify_mcast_hw_path(int index);
-+#else
-+static inline void hnat_npu_mcast_remove(struct mtk_hnat *h) { }
-+static inline bool hnat_npu_mcast_active(void) { return false; }
-+static inline int hnat_npu_mcast_prepare(struct sk_buff *skb,
-+	const struct net_device *out, struct foe_entry *entry, u32 ppe, u32 slot)
-+{
-+	return -EOPNOTSUPP;
-+}
-+#endif
-+
-+#endif
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
 @@ -3,31 +3,25 @@
@@ -30036,13 +29020,19 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  	/* RRO_MSDU_PG_RING2_CFG1_FLD_DRV_EN should be enabled after
  	 * WM FWDL completed, otherwise RRO_MSDU_PG ring may broken
-@@ -2810,13 +2716,17 @@
- 	if (mtk_wed_get_rx_capa(dev) && mtk_wed_rx_buffer_alloc(dev))
- 		return;
+@@ -2820,13 +2726,23 @@
+ 			return;
+ 		}
  
-+	for (i = 0; i < ARRAY_SIZE(dev->rx_wdma); i++)
-+		if (!dev->rx_wdma[i].desc)
-+			mtk_wed_wdma_rx_ring_setup(dev, i, 16, false);
++	for (i = 0; i < ARRAY_SIZE(dev->rx_wdma); i++) {
++		if (dev->rx_wdma[i].desc)
++			continue;
++
++		if (mtk_wed_wdma_rx_ring_setup(dev, i, 16, false)) {
++			dev_err(dev->hw->dev, "wdma rx ring %d setup failed\n", i);
++			return;
++		}
++	}
 +
  	if (dev->wlan.hw_rro) {
  		for (i = 0; i < MTK_WED_RX_PAGE_QUEUES; i++) {
@@ -30059,7 +29049,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		}
  	}
  
-@@ -2854,7 +2764,6 @@
+@@ -2864,7 +2780,6 @@
  
  	mtk_wed_set_512_support(dev, dev->wlan.wcid_512);
  	mtk_wed_amsdu_init(dev);
@@ -30067,7 +29057,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  	mtk_wed_dma_enable(dev);
  	mtk_pse_wdma_enable(dev->hw->eth, dev->wdma_idx, true);
-@@ -2899,10 +2808,9 @@
+@@ -2909,10 +2824,9 @@
  	dev->wdma_idx = hw->index;
  	dev->version = hw->version;
  	dev->hw->pcie_base = mtk_wed_get_pcie_base(dev);
@@ -30079,7 +29069,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  	if (hw->eth->dma_dev == hw->eth->dev &&
  	    of_dma_is_coherent(hw->eth->dev->of_node))
-@@ -2968,11 +2876,12 @@
+@@ -2978,11 +2892,12 @@
  	if (WARN_ON(idx >= ARRAY_SIZE(dev->tx_ring)))
  		return -EINVAL;
  
@@ -30094,7 +29084,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		return -ENOMEM;
  
  	ring->reg_base = MTK_WED_RING_TX(idx);
-@@ -3043,8 +2952,8 @@
+@@ -3053,8 +2968,8 @@
  	if (WARN_ON(idx >= ARRAY_SIZE(dev->rx_ring)))
  		return -EINVAL;
  
@@ -30105,7 +29095,7 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  		return -ENOMEM;
  
  	if (mtk_wed_wdma_tx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
-@@ -3290,7 +3199,6 @@
+@@ -3300,7 +3215,6 @@
  		.msdu_pg_rx_ring_setup = mtk_wed_msdu_pg_rx_ring_setup,
  		.ind_rx_ring_setup = mtk_wed_ind_rx_ring_setup,
  		.rro_3_1_rx_ring_setup = mtk_wed_rro_3_1_rx_ring_setup,
@@ -31624,3 +30614,991 @@ Preserve the 6.12 core; adapt MTK board, network and tunnel interfaces.
  
  /**
   * mtk_usxgmii_select_pcs() - Get MediaTek PCS instance
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
+@@ -0,0 +1,923 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* TOPS multicast uses the public MTK client/table ABI. MDB membership is
++ * learned in process context; packet binding only consumes a verified cache.
++ */
++#include <linux/etherdevice.h>
++#include <linux/if_bridge.h>
++#include <linux/inet.h>
++#include <linux/inetdevice.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/netlink.h>
++#include <linux/rcupdate.h>
++#include <linux/rtnetlink.h>
++#include <linux/slab.h>
++#include <linux/sizes.h>
++#include <linux/workqueue.h>
++#include <net/addrconf.h>
++#include <net/ip.h>
++#include <net/netfilter/nf_conntrack.h>
++#include <net/sock.h>
++#include <net/switchdev.h>
++#include "hnat.h"
++#include "hnat_npu_mcast.h"
++
++#define NPU_MC_GROUPS 64
++#define NPU_MC_MEMBERS 64
++#define NPU_MC_CLIENTS 10
++#define NPU_MC_INVALID 0xff
++#define NPU_MC_TAG 30
++#define NPU_MC_PORT 10 /* Public MT7988 PSE TDMA destination. */
++#define NPU_MC_LOST 0
++#define NPU_MC_RETRY (HZ / 5 + 1)
++
++struct npu_mc_group {
++	__be16 proto;
++	union { __be32 ip; struct in6_addr ip6; } dst;
++	u32 bridge;
++	u32 member[NPU_MC_MEMBERS];
++	u32 generation;
++	unsigned long retry_at;
++	u16 vid;
++	u8 npu_index;
++	bool used, unsupported, dirty, ready;
++};
++
++struct npu_mc_ctx {
++	struct mtk_hnat *h;
++	const struct npu_hnat_mcast_ops *ops;
++	struct socket *sock;
++	u8 *receive_buffer;
++	struct workqueue_struct *queue;
++	struct delayed_work work;
++	struct notifier_block netdev_nb, switchdev_nb;
++	struct npu_mc_group groups[NPU_MC_GROUPS];
++	u8 *lease[MAX_PPE_NUM];
++	u32 lease_count[NPU_MC_GROUPS], lease_total;
++	u32 slots, ppes, sequence;
++	unsigned long flags;
++	unsigned long refresh_at, dump_deadline;
++	bool stopping, paused, dumping, overflow;
++};
++
++static DEFINE_MUTEX(npu_mc_admin);
++static struct npu_mc_ctx __rcu *npu_mc_active;
++
++static bool npu_mc_entry(const struct foe_entry *entry)
++{
++	if (entry->bfib1.state != BIND)
++		return false;
++	if (IS_IPV4_HNAPT(entry) || IS_IPV4_HNAT(entry))
++		return entry->ipv4_hnapt.tops_entry == NPU_MC_TAG;
++	if (IS_IPV6_5T_ROUTE(entry))
++		return entry->ipv6_5t_route.tops_entry == NPU_MC_TAG;
++	return false;
++}
++
++/* The owner ledger is retired through the normal deletion path. Split scans
++ * into bounded critical sections; no MCU callback runs under entry_lock.
++ */
++static void npu_mc_invalidate(struct npu_mc_ctx *ctx, int group)
++{
++	u32 ppe, slot, batch;
++	u64 start;
++
++	spin_lock_bh(&ctx->h->entry_lock);
++	if (!(group < 0 ? ctx->lease_total : ctx->lease_count[group])) {
++		spin_unlock_bh(&ctx->h->entry_lock);
++		return;
++	}
++	spin_unlock_bh(&ctx->h->entry_lock);
++	for (ppe = 0; ppe < ctx->ppes; ppe++) {
++		for (slot = 0; slot < ctx->slots;) {
++			spin_lock_bh(&ctx->h->entry_lock);
++			start = ktime_get_ns();
++			for (batch = 0; slot < ctx->slots && batch < 64; slot++, batch++) {
++				u8 owner = ctx->lease[ppe][slot];
++
++				if (owner == NPU_MC_INVALID || (group >= 0 && owner != group))
++					continue;
++				ctx->lease[ppe][slot] = NPU_MC_INVALID;
++				ctx->lease_count[owner]--;
++				ctx->lease_total--;
++				if (ctx->h->foe_table_cpu[ppe] &&
++				    npu_mc_entry(&ctx->h->foe_table_cpu[ppe][slot]))
++					entry_delete(ppe, slot);
++				if (ktime_get_ns() - start >= 2000000) {
++					slot++;
++					break;
++				}
++			}
++			spin_unlock_bh(&ctx->h->entry_lock);
++			cond_resched();
++		}
++	}
++}
++
++static void npu_mc_dirty(struct npu_mc_group *g)
++{
++	g->ready = false;
++	g->dirty = true;
++	g->generation++;
++}
++
++static bool npu_mc_address_equal(const struct npu_mc_group *a,
++				 const struct npu_mc_group *b)
++{
++	return a->proto == b->proto &&
++		!memcmp(&a->dst, &b->dst, sizeof(a->dst));
++}
++
++static struct npu_mc_group *npu_mc_find(struct npu_mc_ctx *ctx,
++				      const struct npu_mc_group *key, bool create)
++{
++	struct npu_mc_group *free = NULL;
++	u32 i;
++
++	for (i = 0; i < NPU_MC_GROUPS; i++) {
++		struct npu_mc_group *g = &ctx->groups[i];
++
++		if (!g->used) {
++			if (!free)
++				free = g;
++			continue;
++		}
++		if (g->bridge == key->bridge && g->vid == key->vid &&
++		    npu_mc_address_equal(g, key))
++			return g;
++	}
++	if (!create)
++		return NULL;
++	if (!free) {
++		ctx->overflow = true;
++		return NULL;
++	}
++	*free = *key;
++	free->used = true;
++	free->npu_index = NPU_MC_INVALID;
++	npu_mc_dirty(free);
++	for (i = 0; i < NPU_MC_GROUPS; i++)
++		if (ctx->groups[i].used && npu_mc_address_equal(&ctx->groups[i], key))
++			npu_mc_dirty(&ctx->groups[i]);
++	return free;
++}
++
++static int npu_mc_mdb(struct npu_mc_ctx *ctx, struct nlmsghdr *nlh,
++			 const struct br_port_msg *bpm, struct nlattr *info)
++{
++	struct npu_mc_group key = {}, *g;
++	struct br_mdb_entry entry;
++	struct nlattr *attr;
++	int remaining, member = -1, free = -1;
++	bool unsupported = false;
++	u32 i;
++
++	if (nla_len(info) < sizeof(entry))
++		return -EINVAL;
++	memcpy(&entry, nla_data(info), sizeof(entry));
++	if (entry.addr.proto != htons(ETH_P_IP) && entry.addr.proto != htons(ETH_P_IPV6))
++		return 0;
++	key.proto = entry.addr.proto;
++	key.bridge = bpm->ifindex;
++	key.vid = entry.vid;
++	if (key.proto == htons(ETH_P_IP)) {
++		key.dst.ip = entry.addr.u.ip4;
++		if (!ipv4_is_multicast(key.dst.ip) || ipv4_is_local_multicast(key.dst.ip))
++			return 0;
++	} else {
++		key.dst.ip6 = entry.addr.u.ip6;
++		if (!ipv6_addr_is_multicast(&key.dst.ip6) ||
++		    ipv6_addr_is_ll_all_nodes(&key.dst.ip6) ||
++		    (key.dst.ip6.s6_addr[1] & 0xf) <= 2)
++			return 0;
++	}
++	/* This firmware ABI cannot express source-filter exceptions or a CPU
++	 * listener. Keep the complete group in software in those cases.
++	 */
++	unsupported = entry.vid || entry.ifindex == bpm->ifindex ||
++		(entry.flags & MDB_FLAGS_BLOCKED);
++	nla_for_each_attr(attr, (void *)((u8 *)nla_data(info) + NLA_ALIGN(sizeof(entry))),
++			  nla_len(info) - NLA_ALIGN(sizeof(entry)), remaining) {
++		if (nla_type(attr) == MDBA_MDB_EATTR_SOURCE ||
++		    (nla_type(attr) == MDBA_MDB_EATTR_SRC_LIST && nla_len(attr)))
++			unsupported = true;
++		if (nla_type(attr) == MDBA_MDB_EATTR_GROUP_MODE &&
++		    (nla_len(attr) != 1 || nla_get_u8(attr) != MCAST_EXCLUDE))
++			unsupported = true;
++	}
++	if (remaining)
++		return -EINVAL;
++	spin_lock_bh(&ctx->h->entry_lock);
++	g = npu_mc_find(ctx, &key, nlh->nlmsg_type == RTM_NEWMDB);
++	if (!g)
++		goto unlock;
++	for (i = 0; i < NPU_MC_MEMBERS; i++) {
++		if (g->member[i] == entry.ifindex)
++			member = i;
++		if (!g->member[i] && free < 0)
++			free = i;
++	}
++	if (unsupported)
++		g->unsupported = true;
++	if (nlh->nlmsg_type == RTM_NEWMDB) {
++		if (member < 0 && free >= 0)
++			g->member[free] = entry.ifindex;
++		else if (member < 0)
++			ctx->overflow = true;
++	} else if (!unsupported && member >= 0) {
++		g->member[member] = 0;
++	}
++	npu_mc_dirty(g);
++unlock:
++	spin_unlock_bh(&ctx->h->entry_lock);
++	return 0;
++}
++
++static int npu_mc_message(struct npu_mc_ctx *ctx, struct nlmsghdr *nlh)
++{
++	struct br_port_msg *bpm;
++	struct nlattr *mdb, *group, *info;
++	int rem1, rem2, ret;
++
++	/* Old dump fragments must not repopulate a newer membership epoch. */
++	if (nlh->nlmsg_seq && nlh->nlmsg_seq != ctx->sequence)
++		return 0;
++	if (nlh->nlmsg_type == NLMSG_OVERRUN)
++		return -ENOBUFS;
++	if (nlh->nlmsg_type == RTM_NEWLINK || nlh->nlmsg_type == RTM_DELLINK) {
++		u32 i;
++
++		spin_lock_bh(&ctx->h->entry_lock);
++		for (i = 0; i < NPU_MC_GROUPS; i++)
++			if (ctx->groups[i].used)
++				npu_mc_dirty(&ctx->groups[i]);
++		spin_unlock_bh(&ctx->h->entry_lock);
++		return 0;
++	}
++	if (nlh->nlmsg_type == NLMSG_DONE && nlh->nlmsg_seq == ctx->sequence) {
++		if (nlh->nlmsg_flags & NLM_F_DUMP_INTR)
++			return -EAGAIN;
++		if (nlmsg_len(nlh) >= sizeof(int)) {
++			int error;
++
++			memcpy(&error, nlmsg_data(nlh), sizeof(error));
++			if (error)
++				return error;
++		}
++		WRITE_ONCE(ctx->dumping, false);
++		return 0;
++	}
++	if (nlh->nlmsg_type == NLMSG_ERROR) {
++		if (nlmsg_len(nlh) < sizeof(struct nlmsgerr))
++			return -EINVAL;
++		return ((struct nlmsgerr *)nlmsg_data(nlh))->error;
++	}
++	if (nlh->nlmsg_type != RTM_NEWMDB && nlh->nlmsg_type != RTM_DELMDB)
++		return 0;
++	if (nlmsg_len(nlh) < sizeof(*bpm))
++		return -EINVAL;
++	bpm = nlmsg_data(nlh);
++	/* Router-port replication is not represented by a plain MDB member.
++	 * A router notification forces a fresh snapshot and software forwarding.
++	 */
++	info = nlmsg_find_attr(nlh, sizeof(*bpm), MDBA_ROUTER);
++	if (info && nla_len(info)) {
++		u32 i;
++
++		spin_lock_bh(&ctx->h->entry_lock);
++		ctx->overflow = true;
++		for (i = 0; i < NPU_MC_GROUPS; i++)
++			if (ctx->groups[i].used)
++				npu_mc_dirty(&ctx->groups[i]);
++		spin_unlock_bh(&ctx->h->entry_lock);
++	}
++	mdb = nlmsg_find_attr(nlh, sizeof(*bpm), MDBA_MDB);
++	if (!mdb)
++		return 0;
++	nla_for_each_nested(group, mdb, rem1) {
++		if (nla_type(group) != MDBA_MDB_ENTRY)
++			continue;
++		nla_for_each_nested(info, group, rem2) {
++			if (nla_type(info) != MDBA_MDB_ENTRY_INFO)
++				continue;
++			ret = npu_mc_mdb(ctx, nlh, bpm, info);
++			if (ret)
++				return ret;
++		}
++		if (rem2)
++			return -EINVAL;
++	}
++	return rem1 ? -EINVAL : 0;
++}
++
++/* Use recvmsg so netlink can release receive accounting and continue a
++ * multipart dump. Dequeuing sk_receive_queue directly truncates large dumps.
++ */
++static void npu_mc_receive(struct npu_mc_ctx *ctx)
++{
++	struct sockaddr_nl addr;
++	struct nlmsghdr *nlh;
++	struct kvec iov = { .iov_base = ctx->receive_buffer, .iov_len = SZ_32K };
++	int remaining, len, budget = 64;
++
++	while (budget--) {
++		struct msghdr msg = { .msg_name = &addr, .msg_namelen = sizeof(addr) };
++
++		len = kernel_recvmsg(ctx->sock, &msg, &iov, 1, SZ_32K, MSG_DONTWAIT);
++		if (len == -EAGAIN || len == -EWOULDBLOCK)
++			break;
++		if (len <= 0 || (msg.msg_flags & MSG_TRUNC)) {
++			set_bit(NPU_MC_LOST, &ctx->flags);
++			break;
++		}
++		if (msg.msg_namelen < sizeof(addr) || addr.nl_pid)
++			continue;
++		nlmsg_for_each_msg(nlh, (void *)ctx->receive_buffer, len, remaining)
++			if (npu_mc_message(ctx, nlh))
++				set_bit(NPU_MC_LOST, &ctx->flags);
++		if (remaining)
++			set_bit(NPU_MC_LOST, &ctx->flags);
++	}
++}
++
++static int npu_mc_dump(struct npu_mc_ctx *ctx)
++{
++	struct {
++		struct nlmsghdr nlh;
++		struct br_port_msg bpm;
++	} request = {
++		.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct br_port_msg)),
++		.nlh.nlmsg_type = RTM_GETMDB,
++		.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
++		.bpm.family = AF_BRIDGE,
++	};
++	struct sockaddr_nl addr = { .nl_family = AF_NETLINK };
++	struct msghdr msg = { .msg_name = &addr, .msg_namelen = sizeof(addr) };
++	struct kvec iov = { .iov_base = &request, .iov_len = sizeof(request) };
++	int ret;
++
++	request.nlh.nlmsg_seq = ++ctx->sequence;
++	WRITE_ONCE(ctx->dumping, true);
++	ctx->dump_deadline = jiffies + 5 * HZ;
++	ret = kernel_sendmsg(ctx->sock, &msg, &iov, 1, sizeof(request));
++	if (ret != sizeof(request)) {
++		WRITE_ONCE(ctx->dumping, false);
++		return ret < 0 ? ret : -EIO;
++	}
++	return 0;
++}
++
++static void npu_mc_data_ready(struct sock *sk)
++{
++	struct npu_mc_ctx *ctx;
++
++	rcu_read_lock();
++	ctx = rcu_dereference_sk_user_data(sk);
++	if (ctx && !READ_ONCE(ctx->stopping) && !READ_ONCE(ctx->paused))
++		mod_delayed_work(ctx->queue, &ctx->work, 0);
++	rcu_read_unlock();
++}
++
++static void npu_mc_error(struct sock *sk)
++{
++	struct npu_mc_ctx *ctx;
++
++	rcu_read_lock();
++	ctx = rcu_dereference_sk_user_data(sk);
++	if (ctx && !READ_ONCE(ctx->stopping) && !READ_ONCE(ctx->paused)) {
++		set_bit(NPU_MC_LOST, &ctx->flags);
++		mod_delayed_work(ctx->queue, &ctx->work, 0);
++	}
++	rcu_read_unlock();
++}
++
++static bool npu_mc_conflict(struct npu_mc_ctx *ctx, u32 index)
++{
++	u32 i;
++
++	for (i = 0; i < NPU_MC_GROUPS; i++)
++		if (i != index && ctx->groups[i].used &&
++		    npu_mc_address_equal(&ctx->groups[i], &ctx->groups[index]))
++			return true;
++	return false;
++}
++
++static void npu_mc_program(struct npu_mc_ctx *ctx, u32 index)
++{
++	struct mcast_offload_info clients[NPU_MC_CLIENTS] = {};
++	struct npu_mc_group snapshot;
++	struct net_device *dev, *master;
++	u32 i, n = 0, new_index = NPU_MC_INVALID;
++	bool usable;
++	bool members = false;
++	int ret = 0;
++
++	spin_lock_bh(&ctx->h->entry_lock);
++	snapshot = ctx->groups[index];
++	usable = !ctx->paused && !ctx->overflow && !ctx->dumping &&
++		!snapshot.unsupported && !npu_mc_conflict(ctx, index);
++	ctx->groups[index].ready = false;
++	ctx->groups[index].dirty = false;
++	spin_unlock_bh(&ctx->h->entry_lock);
++	npu_mc_invalidate(ctx, index);
++	for (i = 0; i < NPU_MC_MEMBERS; i++)
++		members |= snapshot.member[i] != 0;
++	if (snapshot.npu_index != NPU_MC_INVALID) {
++		ret = ctx->ops->group_delete(snapshot.npu_index);
++		if (ret && ret != -ENOENT) {
++			new_index = snapshot.npu_index;
++			goto publish;
++		}
++		ret = 0;
++	}
++	if (!usable || !ctx->ops->ready())
++		goto publish;
++	for (i = 0; i < NPU_MC_MEMBERS; i++) {
++		struct mcast_offload_info *info;
++
++		if (!snapshot.member[i])
++			continue;
++		if (n == NPU_MC_CLIENTS) {
++			ret = -ENOSPC;
++			break;
++		}
++		dev = dev_get_by_index(&init_net, snapshot.member[i]);
++		if (!dev) {
++			ret = -ENODEV;
++			break;
++		}
++		rcu_read_lock();
++		master = netdev_master_upper_dev_get_rcu(dev);
++		usable = master && master->ifindex == snapshot.bridge &&
++			netif_is_bridge_master(master) && netif_running(dev);
++		rcu_read_unlock();
++		info = &clients[n];
++		ret = usable ? ctx->ops->resolve_client(dev, info) : -ENODEV;
++		dev_put(dev);
++		if (ret)
++			break;
++		info->is_ipv6 = snapshot.proto == htons(ETH_P_IPV6);
++		if (info->is_ipv6) {
++			info->dst.ipv6 = snapshot.dst.ip6;
++			ipv6_eth_mc_map(&snapshot.dst.ip6, info->daddr);
++		} else {
++			info->dst.ip = snapshot.dst.ip;
++			ip_eth_mc_map(snapshot.dst.ip, info->daddr);
++		}
++		n++;
++	}
++	if (ret || !n)
++		goto publish;
++	for (i = 0; i < n; i++) {
++		clients[i].npu_grp_idx = NPU_MC_INVALID;
++		ret = ctx->ops->npu_mcast_client_insert(&clients[i]);
++		/* A failed insertion can retain an empty table if firmware
++		 * cleanup also failed. Preserve that ownership for retry.
++		 */
++		if (clients[i].npu_grp_idx < NPU_MC_GROUPS)
++			new_index = clients[i].npu_grp_idx;
++		if (ret == -EEXIST)
++			ret = 0;
++		if (ret && ret != -EEXIST)
++			break;
++		if (clients[i].npu_grp_idx >= NPU_MC_GROUPS) {
++			ret = -ERANGE;
++			break;
++		}
++		new_index = clients[i].npu_grp_idx;
++	}
++	if (ret && new_index != NPU_MC_INVALID) {
++		/* Keep an index whose firmware deletion failed for the next retry. */
++		if (!ctx->ops->group_delete(new_index))
++			new_index = NPU_MC_INVALID;
++	}
++publish:
++	spin_lock_bh(&ctx->h->entry_lock);
++	/* Even a stale generation must retain ownership of a newly allocated
++	 * firmware slot, so the next pass can delete it before rebuilding.
++	 */
++	ctx->groups[index].npu_index = new_index;
++	if (ctx->groups[index].generation == snapshot.generation && !ctx->paused) {
++		ctx->groups[index].ready = !ret && new_index != NPU_MC_INVALID;
++		if (ret) {
++			ctx->groups[index].dirty = true;
++			ctx->groups[index].retry_at = jiffies + HZ;
++		}
++		if (!members && !snapshot.unsupported && !ret) {
++			ctx->groups[index].used = false;
++			for (i = 0; i < NPU_MC_GROUPS; i++)
++				if (ctx->groups[i].used &&
++				    npu_mc_address_equal(&ctx->groups[i], &snapshot))
++					npu_mc_dirty(&ctx->groups[i]);
++		}
++	} else {
++		ctx->groups[index].dirty = true;
++	}
++	spin_unlock_bh(&ctx->h->entry_lock);
++}
++
++static void npu_mc_work(struct work_struct *work)
++{
++	struct npu_mc_ctx *ctx = container_of(to_delayed_work(work), struct npu_mc_ctx, work);
++	u32 i;
++	bool dirty;
++	int ret;
++
++	if (READ_ONCE(ctx->stopping) || READ_ONCE(ctx->paused))
++		return;
++	npu_mc_receive(ctx);
++	if (READ_ONCE(ctx->dumping) && time_after_eq(jiffies, ctx->dump_deadline))
++		set_bit(NPU_MC_LOST, &ctx->flags);
++	if (time_after_eq(jiffies, ctx->refresh_at) && !READ_ONCE(ctx->dumping)) {
++		bool refresh = READ_ONCE(ctx->overflow);
++
++		spin_lock_bh(&ctx->h->entry_lock);
++		for (i = 0; i < NPU_MC_GROUPS; i++)
++			refresh |= ctx->groups[i].used && ctx->groups[i].unsupported;
++		spin_unlock_bh(&ctx->h->entry_lock);
++		if (refresh)
++			set_bit(NPU_MC_LOST, &ctx->flags);
++		ctx->refresh_at = jiffies + 30 * HZ;
++	}
++	if (test_and_clear_bit(NPU_MC_LOST, &ctx->flags)) {
++		spin_lock_bh(&ctx->h->entry_lock);
++		for (i = 0; i < NPU_MC_GROUPS; i++)
++			ctx->groups[i].ready = false;
++		spin_unlock_bh(&ctx->h->entry_lock);
++		npu_mc_invalidate(ctx, -1);
++		/* Never forget a live firmware group on a failed delete: it could
++		 * otherwise be reused with stale destinations after the new dump.
++		 */
++		for (i = 0; i < NPU_MC_GROUPS; i++) {
++			if (!ctx->groups[i].used || ctx->groups[i].npu_index == NPU_MC_INVALID)
++				continue;
++			ret = ctx->ops->group_delete(ctx->groups[i].npu_index);
++			if (ret && ret != -ENOENT) {
++				set_bit(NPU_MC_LOST, &ctx->flags);
++				goto requeue;
++			}
++			ctx->groups[i].npu_index = NPU_MC_INVALID;
++		}
++		spin_lock_bh(&ctx->h->entry_lock);
++		memset(ctx->groups, 0, sizeof(ctx->groups));
++		ctx->overflow = false;
++		spin_unlock_bh(&ctx->h->entry_lock);
++		if (npu_mc_dump(ctx))
++			set_bit(NPU_MC_LOST, &ctx->flags);
++	}
++	if (!READ_ONCE(ctx->paused) && !READ_ONCE(ctx->dumping) && ctx->ops->ready()) {
++		for (i = 0; i < NPU_MC_GROUPS; i++) {
++			spin_lock_bh(&ctx->h->entry_lock);
++				dirty = ctx->groups[i].used && ctx->groups[i].dirty &&
++					time_after_eq(jiffies, ctx->groups[i].retry_at);
++			spin_unlock_bh(&ctx->h->entry_lock);
++			if (dirty)
++				npu_mc_program(ctx, i);
++		}
++	}
++requeue:
++	if (!READ_ONCE(ctx->stopping) && !READ_ONCE(ctx->paused))
++		mod_delayed_work(ctx->queue, &ctx->work, NPU_MC_RETRY);
++}
++
++static int npu_mc_netdev(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	struct npu_mc_ctx *ctx = container_of(nb, struct npu_mc_ctx, netdev_nb);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	u32 i, member;
++	bool remove = event == NETDEV_UNREGISTER;
++
++	if (dev_net(dev) != &init_net)
++		return NOTIFY_DONE;
++	if (event == NETDEV_CHANGEUPPER) {
++		const struct netdev_notifier_changeupper_info *info = ptr;
++
++		remove = !info->linking;
++	}
++	if (event != NETDEV_DOWN && event != NETDEV_UNREGISTER &&
++	    event != NETDEV_CHANGEUPPER && event != NETDEV_UP && event != NETDEV_CHANGE)
++		return NOTIFY_DONE;
++	spin_lock_bh(&ctx->h->entry_lock);
++	for (i = 0; i < NPU_MC_GROUPS; i++) {
++		struct npu_mc_group *g = &ctx->groups[i];
++
++		if (!g->used)
++			continue;
++		if (remove)
++			for (member = 0; member < NPU_MC_MEMBERS; member++)
++				if (g->bridge == dev->ifindex || g->member[member] == dev->ifindex)
++					g->member[member] = 0;
++		npu_mc_dirty(g);
++	}
++	spin_unlock_bh(&ctx->h->entry_lock);
++	mod_delayed_work(ctx->queue, &ctx->work, 0);
++	return NOTIFY_DONE;
++}
++
++static int npu_mc_switchdev(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	struct npu_mc_ctx *ctx = container_of(nb, struct npu_mc_ctx, switchdev_nb);
++	const struct switchdev_notifier_port_attr_info *info = ptr;
++	u32 i;
++
++	if (event != SWITCHDEV_PORT_ATTR_SET || !info->attr)
++		return NOTIFY_DONE;
++	if (info->attr->id != SWITCHDEV_ATTR_ID_PORT_STP_STATE &&
++	    info->attr->id != SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING &&
++	    info->attr->id != SWITCHDEV_ATTR_ID_BRIDGE_MC_DISABLED)
++		return NOTIFY_DONE;
++	spin_lock_bh(&ctx->h->entry_lock);
++	for (i = 0; i < NPU_MC_GROUPS; i++)
++		if (ctx->groups[i].used)
++			npu_mc_dirty(&ctx->groups[i]);
++	spin_unlock_bh(&ctx->h->entry_lock);
++	mod_delayed_work(ctx->queue, &ctx->work, 0);
++	/* Observe the bridge event without claiming to implement its switch. */
++	return NOTIFY_DONE;
++}
++
++int mtk_npu_hnat_mcast_ops_register(const struct npu_hnat_mcast_ops *ops)
++{
++	struct sockaddr_nl addr = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_MDB | BIT(RTNLGRP_LINK - 1) };
++	struct npu_mc_ctx *ctx;
++	u32 i;
++	int ret = -ENODEV;
++
++	if (!ops || !ops->npu_mcast_client_insert || !ops->group_delete ||
++	    !ops->resolve_client || !ops->ready)
++		return -EINVAL;
++	mutex_lock(&npu_mc_admin);
++	if (rcu_access_pointer(npu_mc_active)) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	if (!hnat_priv || hnat_priv->data->version != MTK_HNAT_V3)
++		goto unlock;
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	ctx->receive_buffer = kmalloc(SZ_32K, GFP_KERNEL);
++	if (!ctx->receive_buffer) {
++		ret = -ENOMEM;
++		goto free;
++	}
++	ctx->h = hnat_priv;
++	ctx->ops = ops;
++	ctx->refresh_at = jiffies + 30 * HZ;
++	ctx->slots = ctx->h->foe_etry_num;
++	ctx->ppes = min_t(u32, ctx->h->ppe_num, MAX_PPE_NUM);
++	if (!ctx->slots || !ctx->ppes) {
++		ret = -ENODEV;
++		goto free;
++	}
++	for (i = 0; i < ctx->ppes; i++) {
++		ctx->lease[i] = kmalloc(ctx->slots, GFP_KERNEL);
++		if (!ctx->lease[i]) {
++			ret = -ENOMEM;
++			goto free;
++		}
++		memset(ctx->lease[i], NPU_MC_INVALID, ctx->slots);
++	}
++	INIT_DELAYED_WORK(&ctx->work, npu_mc_work);
++	ctx->queue = alloc_ordered_workqueue("hnat_npu_mcast", WQ_MEM_RECLAIM);
++	if (!ctx->queue) {
++		ret = -ENOMEM;
++		goto free;
++	}
++	ret = sock_create_kern(&init_net, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, &ctx->sock);
++	if (ret)
++		goto queue;
++	rcu_assign_sk_user_data(ctx->sock->sk, ctx);
++	ctx->sock->sk->sk_data_ready = npu_mc_data_ready;
++	ctx->sock->sk->sk_error_report = npu_mc_error;
++	ret = kernel_bind(ctx->sock, (struct sockaddr *)&addr, sizeof(addr));
++	if (ret)
++		goto socket;
++	ctx->netdev_nb.notifier_call = npu_mc_netdev;
++	ret = register_netdevice_notifier(&ctx->netdev_nb);
++	if (ret)
++		goto socket;
++	ctx->switchdev_nb.notifier_call = npu_mc_switchdev;
++	ret = register_switchdev_blocking_notifier(&ctx->switchdev_nb);
++	if (ret) {
++		unregister_netdevice_notifier(&ctx->netdev_nb);
++		goto socket;
++	}
++	set_bit(NPU_MC_LOST, &ctx->flags);
++	rcu_assign_pointer(npu_mc_active, ctx);
++	mod_delayed_work(ctx->queue, &ctx->work, 0);
++	mutex_unlock(&npu_mc_admin);
++	return 0;
++socket:
++	WRITE_ONCE(ctx->stopping, true);
++	rcu_assign_sk_user_data(ctx->sock->sk, NULL);
++	synchronize_rcu();
++	cancel_delayed_work_sync(&ctx->work);
++	sock_release(ctx->sock);
++queue:
++	destroy_workqueue(ctx->queue);
++free:
++	for (i = 0; i < MAX_PPE_NUM; i++)
++		kfree(ctx->lease[i]);
++	kfree(ctx->receive_buffer);
++	kfree(ctx);
++unlock:
++	mutex_unlock(&npu_mc_admin);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mtk_npu_hnat_mcast_ops_register);
++
++static void npu_mc_stop(struct npu_mc_ctx *ctx)
++{
++	u32 i;
++
++	WRITE_ONCE(ctx->stopping, true);
++	rcu_assign_pointer(npu_mc_active, NULL);
++	rcu_assign_sk_user_data(ctx->sock->sk, NULL);
++	unregister_switchdev_blocking_notifier(&ctx->switchdev_nb);
++	unregister_netdevice_notifier(&ctx->netdev_nb);
++	synchronize_rcu();
++	cancel_delayed_work_sync(&ctx->work);
++	sock_release(ctx->sock);
++	npu_mc_invalidate(ctx, -1);
++	for (i = 0; i < NPU_MC_GROUPS; i++)
++		if (ctx->groups[i].used && ctx->groups[i].npu_index != NPU_MC_INVALID)
++			ctx->ops->group_delete(ctx->groups[i].npu_index);
++	destroy_workqueue(ctx->queue);
++	for (i = 0; i < MAX_PPE_NUM; i++)
++		kfree(ctx->lease[i]);
++	kfree(ctx->receive_buffer);
++	kfree(ctx);
++}
++
++int mtk_npu_hnat_mcast_ops_unregister(const struct npu_hnat_mcast_ops *ops)
++{
++	struct npu_mc_ctx *ctx;
++	int ret = 0;
++
++	mutex_lock(&npu_mc_admin);
++	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
++	if (ctx && ctx->ops == ops)
++		npu_mc_stop(ctx);
++	else if (ctx)
++		ret = -EINVAL;
++	mutex_unlock(&npu_mc_admin);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mtk_npu_hnat_mcast_ops_unregister);
++
++void hnat_npu_mcast_remove(struct mtk_hnat *h)
++{
++	struct npu_mc_ctx *ctx;
++
++	mutex_lock(&npu_mc_admin);
++	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
++	if (ctx && ctx->h == h)
++		npu_mc_stop(ctx);
++	mutex_unlock(&npu_mc_admin);
++}
++
++void hnat_npu_mcast_pause(const struct npu_hnat_mcast_ops *ops)
++{
++	struct npu_mc_ctx *ctx;
++	u32 i;
++
++	mutex_lock(&npu_mc_admin);
++	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
++	if (ctx && ctx->ops == ops) {
++		WRITE_ONCE(ctx->paused, true);
++		cancel_delayed_work_sync(&ctx->work);
++		spin_lock_bh(&ctx->h->entry_lock);
++		for (i = 0; i < NPU_MC_GROUPS; i++) {
++			npu_mc_dirty(&ctx->groups[i]);
++			ctx->groups[i].npu_index = NPU_MC_INVALID;
++		}
++		spin_unlock_bh(&ctx->h->entry_lock);
++		npu_mc_invalidate(ctx, -1);
++	}
++	mutex_unlock(&npu_mc_admin);
++}
++EXPORT_SYMBOL_GPL(hnat_npu_mcast_pause);
++
++void hnat_npu_mcast_resume(const struct npu_hnat_mcast_ops *ops)
++{
++	struct npu_mc_ctx *ctx;
++
++	mutex_lock(&npu_mc_admin);
++	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
++	if (ctx && ctx->ops == ops) {
++		WRITE_ONCE(ctx->paused, false);
++		mod_delayed_work(ctx->queue, &ctx->work, 0);
++	}
++	mutex_unlock(&npu_mc_admin);
++}
++EXPORT_SYMBOL_GPL(hnat_npu_mcast_resume);
++
++bool hnat_npu_mcast_active(void)
++{
++	return rcu_access_pointer(npu_mc_active) != NULL;
++}
++
++/* entry_lock serializes cache validation and the caller's BIND publication. */
++int hnat_npu_mcast_prepare(struct sk_buff *skb, const struct net_device *out,
++			 struct foe_entry *entry, u32 ppe, u32 slot)
++{
++	struct npu_mc_group key = {}, *g;
++	struct npu_mc_ctx *ctx;
++	struct net_device *br;
++	u32 j;
++	int ret = -EOPNOTSUPP;
++
++	lockdep_assert_held(&hnat_priv->entry_lock);
++	rcu_read_lock();
++	ctx = rcu_dereference(npu_mc_active);
++	if (!ctx || READ_ONCE(ctx->paused) || ctx->overflow || READ_ONCE(ctx->dumping) ||
++	    dev_net(out) != &init_net || ppe >= ctx->ppes || slot >= ctx->slots)
++		goto unlock;
++	br = netdev_master_upper_dev_get_rcu((struct net_device *)out);
++	if (!br || !netif_is_bridge_master(br) || br_vlan_enabled(br) ||
++	    skb_vlan_tag_present(skb) || eth_type_vlan(skb->protocol))
++		goto unlock;
++	key.bridge = br->ifindex;
++	if (IS_IPV4_HNAPT(entry) || IS_IPV4_HNAT(entry)) {
++		key.proto = htons(ETH_P_IP);
++		key.dst.ip = htonl(entry->ipv4_hnapt.dip);
++	} else if (IS_IPV6_5T_ROUTE(entry)) {
++		key.proto = htons(ETH_P_IPV6);
++		key.dst.ip6.s6_addr32[0] = htonl(entry->ipv6_5t_route.ipv6_dip0);
++		key.dst.ip6.s6_addr32[1] = htonl(entry->ipv6_5t_route.ipv6_dip1);
++		key.dst.ip6.s6_addr32[2] = htonl(entry->ipv6_5t_route.ipv6_dip2);
++		key.dst.ip6.s6_addr32[3] = htonl(entry->ipv6_5t_route.ipv6_dip3);
++	} else {
++		goto unlock;
++	}
++	g = npu_mc_find(ctx, &key, false);
++	if (!g || !g->ready)
++		goto unlock;
++	/* The firmware group is shared by all sources. Decline a sender which
++	 * is itself a listener: per-ingress split horizon needs a separate ABI.
++	 */
++	for (j = 0; j < NPU_MC_MEMBERS; j++)
++		if (g->member[j] && g->member[j] == skb->skb_iif)
++			goto unlock;
++	if (!skb->skb_iif || skb->skb_iif == br->ifindex)
++		goto unlock;
++	if (key.proto == htons(ETH_P_IP)) {
++		entry->ipv4_hnapt.iblk2.dp = NPU_MC_PORT;
++		entry->ipv4_hnapt.iblk2.mcast = 0;
++		entry->ipv4_hnapt.iblk2.fqos = 0;
++		entry->ipv4_hnapt.tport_id = 0;
++		entry->ipv4_hnapt.tops_entry = NPU_MC_TAG;
++		entry->ipv4_hnapt.etype = key.proto;
++	} else {
++		entry->ipv6_5t_route.iblk2.dp = NPU_MC_PORT;
++		entry->ipv6_5t_route.iblk2.mcast = 0;
++		entry->ipv6_5t_route.iblk2.fqos = 0;
++		entry->ipv6_5t_route.tport_id = 0;
++		entry->ipv6_5t_route.tops_entry = NPU_MC_TAG;
++		entry->ipv6_5t_route.etype = key.proto;
++	}
++	entry->bfib1.vlan_layer = 0;
++	entry->bfib1.vpm = 0;
++	if (ctx->lease[ppe][slot] != g - ctx->groups) {
++		u8 old = ctx->lease[ppe][slot];
++
++		if (old != NPU_MC_INVALID)
++			ctx->lease_count[old]--;
++		else
++			ctx->lease_total++;
++		ctx->lease[ppe][slot] = g - ctx->groups;
++		ctx->lease_count[g - ctx->groups]++;
++	}
++	ret = 0;
++unlock:
++	rcu_read_unlock();
++	return ret;
++}
++
++void hnat_notify_mcast_sw_path(int index)
++{
++	struct npu_mc_ctx *ctx;
++	u32 i;
++
++	rcu_read_lock();
++	ctx = rcu_dereference(npu_mc_active);
++	if (ctx) {
++		spin_lock_bh(&ctx->h->entry_lock);
++		for (i = 0; i < NPU_MC_GROUPS; i++)
++			if (ctx->groups[i].npu_index == index)
++				npu_mc_dirty(&ctx->groups[i]);
++		spin_unlock_bh(&ctx->h->entry_lock);
++		mod_delayed_work(ctx->queue, &ctx->work, 0);
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(hnat_notify_mcast_sw_path);
++
++void hnat_notify_mcast_hw_path(int index)
++{
++	hnat_notify_mcast_sw_path(index);
++}
++EXPORT_SYMBOL_GPL(hnat_notify_mcast_hw_path);
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _HNAT_NPU_MCAST_H
++#define _HNAT_NPU_MCAST_H
++
++#include <linux/if_ether.h>
++#include <linux/in6.h>
++#include <linux/errno.h>
++
++struct mtk_hnat;
++struct net_device;
++struct sk_buff;
++struct foe_entry;
++
++/* Shared with the public MTK NPU multicast adapter. No device pointers are
++ * retained in firmware parameters. Destination IDs are firmware ABI values.
++ */
++struct mcast_offload_info {
++	union { __be32 ip; struct in6_addr ipv6; } dst;
++	union { __be32 ip; struct in6_addr ipv6; } src;
++	u32 dest;
++	u8 daddr[ETH_ALEN];
++	u8 pqid;
++	u8 dsa_port;
++	bool is_ipv6;
++	bool m2u_en;
++	u32 npu_grp_idx;
++};
++
++struct npu_hnat_mcast_ops {
++	int (*npu_mcast_client_insert)(struct mcast_offload_info *info);
++	int (*npu_mcast_client_delete)(struct mcast_offload_info *info);
++	int (*npu_mcast_client_update)(struct mcast_offload_info *info);
++	int (*group_delete)(u8 index);
++	int (*resolve_client)(struct net_device *dev, struct mcast_offload_info *info);
++	bool (*ready)(void);
++};
++
++#if IS_ENABLED(CONFIG_MEDIATEK_NETSYS_V3)
++int mtk_npu_hnat_mcast_ops_register(const struct npu_hnat_mcast_ops *ops);
++int mtk_npu_hnat_mcast_ops_unregister(const struct npu_hnat_mcast_ops *ops);
++void hnat_npu_mcast_pause(const struct npu_hnat_mcast_ops *ops);
++void hnat_npu_mcast_resume(const struct npu_hnat_mcast_ops *ops);
++void hnat_npu_mcast_remove(struct mtk_hnat *h);
++bool hnat_npu_mcast_active(void);
++int hnat_npu_mcast_prepare(struct sk_buff *skb, const struct net_device *out,
++			 struct foe_entry *entry, u32 ppe, u32 slot);
++void hnat_notify_mcast_sw_path(int index);
++void hnat_notify_mcast_hw_path(int index);
++#else
++static inline void hnat_npu_mcast_remove(struct mtk_hnat *h) { }
++static inline bool hnat_npu_mcast_active(void) { return false; }
++static inline int hnat_npu_mcast_prepare(struct sk_buff *skb,
++	const struct net_device *out, struct foe_entry *entry, u32 ppe, u32 slot)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif

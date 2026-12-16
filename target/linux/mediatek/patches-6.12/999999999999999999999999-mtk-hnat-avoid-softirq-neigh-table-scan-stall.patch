@@ -27,34 +27,42 @@ Fix this by:
 ---
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
-@@ -484,8 +484,12 @@
- 	int index, i, ret = 0;
+@@ -486,30 +486,36 @@
+ 	int ret = 0;
  
  	for (i = 0; i < CFG_PPE_NUM; i++) {
 +		if (!hnat_priv->foe_table_cpu[i])
 +			continue;
- 		entry = hnat_priv->foe_table_cpu[i];
- 		for (index = 0; index < hnat_priv->foe_etry_num; entry++, index++) {
-+			if (!hnat_entry_peek_bind(entry, NULL))
-+				continue;
- 			if (hnat_account_enabled(hnat_priv)) {
- 				if (!hnat_account_clear_snapshot(hnat_priv, i, index,
- 							 &snapshot, &account_generation))
-@@ -497,7 +501,6 @@
- 				if (!hnat_account_clear_if_generation(hnat_priv, i, index,
- 							      true, account_generation))
- 					memset(entry, 0, sizeof(*entry));
+ 		for (index = 0; index < hnat_priv->foe_etry_num; index++) {
+ 			if (accounted) {
+ 				index = hnat_account_roam_snapshot(hnat_priv, i, index,
+ 								   &snapshot, &account_generation);
+ 				if (index >= hnat_priv->foe_etry_num)
+ 					break;
+ 				match = &snapshot;
+ 			} else {
+ 				match = &hnat_priv->foe_table_cpu[i][index];
++				if (!hnat_entry_peek_bind(match, NULL))
++					continue;
+ 			}
+ 			if (match->bfib1.state == BIND && entry_mac_cmp(match, mac)) {
+ 				/* Count MAC matches as before; a raced rebind is not erased. */
+ 				if (accounted)
+ 					hnat_account_clear_if_generation(hnat_priv, i, index,
+ 									 true, account_generation);
+ 				else
+ 					memset(match, 0, sizeof(*match));
 -				hnat_cache_ebl(1);
  				if (debug_level >= 2)
- 					pr_info("matched entry idx = %d\n", index);
+ 					pr_info("matched entry idx = %u\n", index);
  				ret++;
-@@ -505,6 +508,9 @@
+ 			}
  		}
  	}
- 
++
 +	if (ret > 0)
 +		hnat_cache_ebl(1);
-+
+ 
  	if(!ret && debug_level >= 2)
  		pr_info("entry not found\n");
  

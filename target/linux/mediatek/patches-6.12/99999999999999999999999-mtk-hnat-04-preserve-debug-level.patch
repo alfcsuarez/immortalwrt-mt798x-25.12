@@ -1,0 +1,17 @@
+Subject: [PATCH] net: mediatek: hnat: preserve debug level on static entry writes
+
+Writing a static entry should not enable verbose debugging for all flows.
+Keep the existing raw entry dump threshold in entry_detail().
+
+Partial backport of mediatek/mtk-openwrt-feeds ea0e568e7a5b8d0ea309b6924cfbcf28c979b25e.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -3143,7 +3143,6 @@ static ssize_t hnat_static_entry_write(struct file *file,
+ 				 false, 0, NULL))
+ 		memcpy(foe, &entry, sizeof(entry));
+ 
+-	debug_level = 7;
+ 	entry_detail(ppe_id, hash);
+ 
+ 	return len;

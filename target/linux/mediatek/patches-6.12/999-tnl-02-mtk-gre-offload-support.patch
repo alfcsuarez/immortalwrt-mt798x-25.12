@@ -8,10 +8,11 @@
  #include <net/netns/generic.h>
  #include <net/rtnetlink.h>
  #include <net/gre.h>
-@@ -901,6 +902,24 @@ static int ipgre_close(struct net_device
+@@ -974,6 +975,24 @@
+ 	return 0;
  }
  #endif
- 
++
 +#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
 +static int gre_dev_flow_offload_check(struct flow_offload_hw_path *path)
 +{
@@ -29,12 +30,11 @@
 +	return 0;
 +}
 +#endif /* CONFIG_NF_FLOW_TABLE */
-+
+ 
  static const struct net_device_ops ipgre_netdev_ops = {
  	.ndo_init		= ipgre_tunnel_init,
- 	.ndo_uninit		= ip_tunnel_uninit,
-@@ -1264,6 +1283,9 @@ static const struct net_device_ops gre_t
- 	.ndo_get_stats64	= ip_tunnel_get_stats64,
+@@ -1344,6 +1363,9 @@
+ 	.ndo_get_stats64	= dev_get_tstats64,
  	.ndo_get_iflink		= ip_tunnel_get_iflink,
  	.ndo_fill_metadata_dst	= gre_fill_metadata_dst,
 +#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)

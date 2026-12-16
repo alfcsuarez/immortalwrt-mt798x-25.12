@@ -123,7 +123,7 @@ local function dbm(value)
     if type(value) ~= "number" then return end
     -- rpcd serializes dBm in a 32-bit ubus integer.
     if value >= 2^31 then value = value - 2^32 end
-    if value < 0 and value >= -127 then return value end
+    if value % 1 == 0 and value < 0 and value >= -128 then return value end
 end
 
 local function label(value)
@@ -140,6 +140,19 @@ end
 
 -- A per-direction rate sample, not a station capability or negotiated maximum.
 local phy_codes = {ht={4, "is_11n"}, vht={5, "is_11ac"}, he={6, "is_11ax"}, eht={7, "is_11be"}}
+-- Network 11.1.61 decodes the station chwidth as TOTAL MHz; code 4 is
+-- 240 MHz, not split 80+80. There is no split-layout inform code.
+local channel_width_code = {[20]=0, [40]=1, [80]=2, [160]=3, [240]=4, [320]=5}
+local other_width = {[1]=true, [2]=true, [4]=true, [5]=true, [8]=true, [10]=true, [16]=true}
+local function sampled_width(stats)
+    local mhz, layout = stats.mhz, stats.width_layout
+    if not (channel_width_code[mhz] or other_width[mhz]) then return end
+    if mhz ~= 160 then return mhz, tostring(mhz) end
+    -- Generic rates can fold split 80+80 into 160. Only retain explicit
+    -- directional metadata; the AP configuration is never station evidence.
+    if layout == "160" or layout == "80+80" then return mhz, layout end
+    return mhz
+end
 local function sampled_phy(stats)
     -- The driver decodes the mode independently of rate/MCS/NSS validity.
     -- A missing bitrate must not erase a known mode, including at MCS 0.
@@ -167,13 +180,25 @@ local function station_table(stations, hosts, ap)
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
                 device_name=override, model_source=override and "manual"}
             if #(host.ip6addrs or {}) > 0 then row.ipv6 = host.ip6addrs end
-            if row.signal and row.noise then row.rssi = row.signal - row.noise end
+            -- Older iwinfo versions may wrap an out-of-range noise floor
+            -- or report signal == noise when the SNR query failed.
+            if row.signal and row.signal <= -127 then row.signal = nil end
+            if ap.identity_network and type(sta.noise) == "number" and sta.noise > 0 and sta.noise <= 127
+                and type(sta.tx) == "table" and sta.tx.bytes == 0 and sta.tx.rate == 0 and sta.tx.mhz == 0 then
+                row.signal = nil
+            end
+            if row.signal and row.noise and row.signal > row.noise then
+                row.rssi = row.signal - row.noise
+            else
+                row.noise = nil
+            end
+            local widths = {}
             for _, dir in ipairs({"rx", "tx"}) do
                 local stats = sta[dir] or {}
                 row[dir .. "_bytes"] = stats.bytes
                 row[dir .. "_packets"] = stats.packets
                 if stats.mcs then row[dir .. "_mcs"] = stats.mcs end
-                if stats.nss and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
+                if type(stats.nss) == "number" and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
                 local mode, contradictory = sampled_phy(stats)
                 if mode then
                     row[mode[2]] = true
@@ -182,14 +207,88 @@ local function station_table(stations, hosts, ap)
                 -- rpcd emits zero without a PHY sample. Older WEXT tables
                 -- can also decode an empty rate word as legacy CCK 1 Mbit/s.
                 local rate = stats.rate
-                if not contradictory and type(rate) == "number" and rate > 0 and (ap.radio == "ng" or mode or rate ~= 1000) then
+                if not contradictory and type(rate) == "number" and rate > 0 and rate % 1 == 0
+                    and (ap.radio == "ng" or mode or rate ~= 1000) then
                     row[dir .. "_rate"] = rate
+                elseif req.op == "overview" and not contradictory and rate == 0 then
+                    local issue = stats.rate_issue
+                    if issue == "invalid_cck" and not mode then
+                        row[dir .. "_rate_issue"] = issue
+                    elseif (issue == "mu_no_ru" or issue == "tb_no_ru") and mode and mode[1] >= 6 then
+                        row[dir .. "_rate_issue"] = issue
+                    end
+                end
+                -- A tagged PHY sample can carry a real width without usable
+                -- kbps (e.g. MU lacking RU size or EHT DUP). An untagged
+                -- zero WEXT word and genuine 1 Mbps CCK are indistinguishable.
+                if not contradictory and (mode or (row[dir .. "_rate"] and rate ~= 1000)) then
+                    local mhz, layout = sampled_width(stats)
+                    widths[dir] = mhz
+                    if req.op == "overview" then
+                        row[dir .. "_width_mhz"], row[dir .. "_width_layout"] = mhz, layout
+                        if dir == "rx" and mode and mode[1] == 7 and mhz == 320
+                            and stats.allocation_mhz == 240 and row.rx_rate then
+                            row.rx_allocation_mhz = 240
+                        end
+                    end
                 end
             end
+            -- Network accepts one width and stream count per link. Only
+            -- publish a common value supported by both directional samples.
+            if widths.rx and widths.rx == widths.tx then row.chwidth = channel_width_code[widths.rx] end
+            if row.rx_rate and row.tx_rate and row.rx_nss == row.tx_nss then row.nss = row.rx_nss end
             rows[#rows+1] = row
         end
     end
     return rows
+end
+
+-- Only try once, inside the identity census. A second query may see
+-- an accepted uplink vector or a decodable SU transmission. Never
+-- combine an allocation with another sample's MCS, width or streams.
+local function missing_ru(sample)
+    if type(sample) ~= "table" or sample.rate ~= 0 then return false end
+    local mode = sampled_phy(sample)
+    return mode and mode[1] == 7 and
+        (sample.rate_issue == "mu_no_ru" or sample.rate_issue == "tb_no_ru")
+end
+
+local function retry_rates(ap, stations)
+    if not ap.identity_network or #stations == 0 then return end
+    local by_mac, needed = {}, false
+    for _, sta in ipairs(stations) do
+        if type(sta.mac) ~= "string" or by_mac[sta.mac] then return end
+        by_mac[sta.mac] = sta
+        needed = needed or missing_ru(sta.rx) or missing_ru(sta.tx)
+    end
+    if not needed then return end
+    local ok, reply = pcall(call, "iwinfo", "assoclist", {device=ap.name})
+    local fresh = ok and type(reply) == "table" and reply.results
+    if type(fresh) ~= "table" or #fresh ~= #stations then return end
+    local seen = {}
+    for _, sta in ipairs(fresh) do
+        if type(sta) ~= "table" then return end
+        local old = by_mac[sta.mac]
+        if not old or seen[sta.mac] or type(old.connected_time) ~= "number" or
+            type(sta.connected_time) ~= "number" or sta.connected_time < old.connected_time or
+            sta.connected_time > old.connected_time + 1 then return end
+        seen[sta.mac] = true
+    end
+    for _, sta in ipairs(fresh) do
+        local old = by_mac[sta.mac]
+        for _, dir in ipairs({"rx", "tx"}) do
+            local sample = sta[dir]
+            if missing_ru(old[dir]) and type(sample) == "table" and not sample.rate_issue and
+                type(sample.rate) == "number" and sample.rate > 0 and sample.rate <= 2147483647 and
+                sample.rate % 1 == 0 then
+                local mode = sampled_phy(sample)
+                if mode and mode[1] == 7 then
+                    sample.bytes, sample.packets = old[dir].bytes, old[dir].packets
+                    old[dir] = sample
+                end
+            end
+        end
+    end
 end
 
 -- A driver assigns AP indices in UCI order. Insert or enable only after the last
@@ -279,16 +378,17 @@ local fixed_security = {
     ["sae-mixed"]=true, ["sae-mixed+ccmp"]=true, psk2=true, ["psk2+ccmp"]=true, ["psk2+aes"]=true,
     owe=true, ["owe+ccmp"]=true,
 }
-local function fixed_network(cfg, applied)
+local function fixed_network(cfg, applied, ordinary)
     if type(cfg) ~= "table" or type(applied) ~= "table" or cfg.encryption ~= applied.encryption
-        or not fixed_security[cfg.encryption] then return end
+        or not (fixed_security[cfg.encryption] or (ordinary and cfg.encryption == "none")) then return end
     local function one(s)
         for k, v in pairs(s) do
             if type(k) == "string" and (k:lower():find("vlan", 1, true) or k:lower():find("radius", 1, true)
                 or k == "auth_server" or k == "auth_servers" or k == "wpa_psk_file" or k == "wpa_psk_radius"
                 or k == "hostapd_options" or k == "hostapd_bss_options" or k == "psk_file" or k == "sae_password" or k == "sae_password_file" or k == "ppsk"
                 or k == "per_sta_vif" or k == "wds" or k == "mwds" or k == "mac_repeater") then
-                if v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
+                local off = ordinary and k == "mac_repeater" and v == "false" and applied[k] == false
+                if not off and v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
             end
         end
         local n = s.network
@@ -378,6 +478,7 @@ local function snapshot()
     local slots, other_ssids, direct_radios = {}, {}, {}
     local mlo_members = {}
     local hosts
+    local l3_devices = {}
     local owned = selected()
     local stale_mlo = {}
     local mlo_busy = automatic and group_reserved() or false
@@ -511,9 +612,20 @@ local function snapshot()
                         tx_power=info.txpower or row.tx_power, up=true}
                     if (req.op == "snapshot" or req.op == "overview") and req.stations ~= false and not radio.pending and not radio.setup_failed
                         and not radio.retry_setup_failed and vif and vif.config
-                        and c.ssid == observed and vif.config.ssid == observed
-                        and profile_group(dev, iface, radio_profile(), observed) == "1" then
-                        ap.identity_network = fixed_network(c, vif.config)
+                        and c.ssid == observed and vif.config.ssid == observed then
+                        if profile_group(dev, iface, radio_profile(), observed) == "1" then
+                            ap.identity_network = fixed_network(c, vif.config)
+                        end
+                        local n = not radio.teardown_failed and fixed_network(c, vif.config, true)
+                        if n then
+                            if l3_devices[n] == nil then
+                                local state = call("network.interface." .. n, "status")
+                                l3_devices[n] = state.up == true and not state.pending and state.l3_device or false
+                            end
+                            if type(l3_devices[n]) == "string" then
+                                ap.address_network, ap.address_device = n, l3_devices[n]
+                            end
+                        end
                     end
                     if req.op == "overview" and req.radio_details and eht and not radio.pending and
                         not radio.setup_failed and not radio.retry_setup_failed and vif.config and
@@ -531,6 +643,12 @@ local function snapshot()
                     local stations = req.stations ~= false and call("iwinfo", "assoclist", {device=iface}).results
                     if type(stations) == "table" then
                         if #stations > 0 and not hosts then hosts = identities() end
+                        -- New MT7990 drivers resample only the missing direction
+                        -- inside the original association snapshot.
+                        if ap.identity_network and #stations > 0 and
+                            not fs.stat("/sys/module/mt_wifi/parameters/be14_rate_retry_abi") then
+                            retry_rates(ap, stations)
+                        end
                         ap.sta_table = station_table(stations, hosts or {}, ap)
                     end
                     aps[#aps+1] = ap
@@ -588,7 +706,18 @@ local function snapshot()
     for _, binding in pairs(bindings) do
         binding.bridge_attached = dev ~= nil and binding.master == dev
     end
+    local mld_models = {}
+    if measuring then
+        cursor:foreach("be14_ucg", "mld", function(c)
+            local key = c[".name"]
+            if key and key:match("^mld_%x+$") then
+                if c.discover == "1" then mld_models[key] = ""
+                else mld_models[key] = label(c.model) end
+            end
+        end)
+    end
     return {radios=radios, aps=aps, bindings=bindings, mac=device_mac(mgmt_dev),
+        mld_models=next(mld_models) and mld_models or nil,
         vap_inventory_incomplete=vap_inventory_incomplete or nil,
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
