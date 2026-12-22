@@ -1,11 +1,15 @@
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
-@@ -659,7 +659,7 @@
+@@ -659,7 +659,11 @@
++#ifdef CONFIG_XFRM
  	if (dst && dst_xfrm(dst)) {
  		entry = flow_action_entry_next(flow_rule);
++		if (!entry)
++			return -E2BIG;
  		entry->id = FLOW_ACTION_IPSEC_PUSH;
 -		memcpy(&entry->ipsec.xs, dst->xfrm, sizeof(struct xfrm_state));
 +		memcpy(&entry->ipsec.xs, dst_xfrm(dst), sizeof(struct xfrm_state));
  	}
++#endif
  
  	return 0;

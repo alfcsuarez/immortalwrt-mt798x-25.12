@@ -4,6 +4,7 @@
 'require poll';
 
 const getUsage = rpc.declare({ object:'router.status', method:'getNpuUsage', reject:true, nobatch:true });
+const getRate = rpc.declare({ object:'luci.dpdk.rates', method:'read', params:['source'], reject:true, nobatch:true });
 const api = {};
 function npuPercent(milli) {
 	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
@@ -15,13 +16,32 @@ function npuPercent(milli) {
 	return (below ? '<' : '') + (hundredths / 100).toFixed(2) + '%';
 }
 
-async function readStatus() {
+// Bound read-only polling. A late settlement cannot refresh the page.
+// Never time out or replay a mode-changing request here.
+const RATE_WINDOW=15000;
+async function readWithin(request,ms) {
+	let timer;
+	try {
+		return await Promise.race([request,new Promise(resolve=>{
+			timer=setTimeout(()=>resolve(null),ms);
+		})]);
+	} catch (_) { return null; }
+	finally { clearTimeout(timer); }
+}
+
+async function readStatus(withHistory=false) {
 	const started=performance.now();
-	const s=await api.status().catch(()=>null);
-	if (s?.monitor) s.sampleStarted=started;
+	let s;
+	try { s=await readWithin(api.status(withHistory),RATE_WINDOW); }
+	catch (_) { return null; }
+	if (performance.now()-started>=RATE_WINDOW) return null;
+	if (s?.ok) s.sampleStarted=started;
 	if (s?.ok && s.mode==='normal') {
 		s.npu_milli=null;
-		const u=await getUsage().catch(()=>null);
+		const since=performance.now();
+		let u;
+		try { u=await readWithin(getUsage(),3000); } catch (_) { u=null; }
+		if (performance.now()-since>=3000) u=null;
 		if (u?.schema===1 && u.available===true && u.unit==='mean_core_busy_percent' &&
 		    u.coverage==='complete' && u.core_count===5 && Number.isInteger(u.percent_milli) &&
 		    u.percent_milli>=0 && u.percent_milli<=100000) s.npu_milli=u.percent_milli;
@@ -31,12 +51,12 @@ async function readStatus() {
 for (const method of ['status','monitor','start','stop','lookup','add','del'])
 	api[method] = rpc.declare({
 		object: 'luci.dpdk', method, reject: true, nobatch: method !== 'status',
-		params: method === 'monitor' ? ['source'] : method === 'lookup' ? ['mac'] : ['add','del'].includes(method) ? ['mac','port'] : []
+		params: method === 'status' ? ['history'] : method === 'monitor' ? ['source'] : method === 'lookup' ? ['mac'] : ['add','del'].includes(method) ? ['mac','port'] : []
 	});
 
 const modes = {
 	normal: ['普通模式', '由系统处理网络流量，保留原有路由和硬件加速。'],
-	monitor: ['旁路监测模式', 'LAN / WAN 首次有效采样后保存，保留配置升级或重启时自动恢复。恢复失败退回普通模式，选择普通模式可取消下次恢复。只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0 和 RX。采样时自动校验 CX0，失败时由 CPU 接替。负载有效且低于 95% 时开启 RX 观察。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
+	monitor: ['旁路监测模式', 'LAN / WAN 首次有效采样后保存，保留配置升级或重启时自动恢复。恢复失败退回普通模式，选择普通模式可取消下次恢复。只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。任一核达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0 和 RX。采样时自动校验 CX0，失败时由 CPU 接替。分核负载有效且全部低于 95% 时开启 RX 观察。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
 	isolated: ['独立网口模式', '两个无 IP 的独立网口做二层转发，绕过路由和防火墙。掉链或心跳超时自动释放，恢复后需重新启动。'],
 	full: ['完整接管模式', '自研 ePMD 直接使用双 SFP+ 的 DMA 队列。只能用独立 RAM 镜像从串口冷启动，普通固件无法在线切换。']
 };
@@ -126,6 +146,8 @@ function hardwarePathLines(m) {
 		d.tcp+d.udp+d.skipped===d.total && valid(d.npu) && valid(d.cpu) && d.npu+d.cpu===d.records) {
 		detail.push('全机 PPE 增量 '+bytes(d.total)+' · TCP '+bytes(d.tcp)+' · UDP '+bytes(d.udp)+
 			' · 未分类 '+bytes(d.skipped)+' · CX0 '+count(d.npu)+' 条 · CPU '+count(d.cpu)+' 条');
+		if (valid(d.bridge_bytes) && d.bridge_bytes<=d.total-d.skipped)
+			detail.push('其中桥接 '+bytes(d.bridge_bytes));
 		if (d.rules_error) detail.push('PPE 规则读取失败或格式无效');
 		if (d.cx0_disabled) detail.push('PPE 汇总校验失败，本次监测已停用 CX0 汇总');
 		else if (d.errors) detail.push('PPE 批处理异常，已回退 CPU');
@@ -149,6 +171,8 @@ function hardwarePathLines(m) {
 		detail.push('PPE 副本中的 Wi-Fi 样本 —');
 	}
 	if (valid(r?.attempts) && (!m.rx_observer || ['sampled','idle','incomplete'].includes(m.rx_observer))) {
+		if (valid(r.moved_rings) && r.moved_rings<=4)
+			detail.push('TDMA 指针有变化的队列 '+count(r.moved_rings)+'/4');
 		if (valid(r.attempted_rings) && r.attempted_rings<=4 && valid(r.valid_rings) && r.valid_rings<=r.attempted_rings)
 			detail.push('TDMA 队列 · 已检查 '+r.attempted_rings+'/4 · 有效 '+r.valid_rings+'/4');
 		const rings=r.valid_rings===undefined && r.attempted_rings===undefined ||
@@ -162,7 +186,7 @@ function hardwarePathLines(m) {
 			' · QDMA '+count(r.qdma)+' · WDMA '+count(r.wdma)+' · 跳过异常 '+count(r.rejected) :
 			r.attempts ?
 			'TDMA 接收队列观察 — · 无有效样本 · 跳过异常 '+count(r.rejected) :
-			'TDMA 接收队列观察 · 本轮无观察机会');
+			r.moved_rings ? 'TDMA 队列有活动，未取得有效样本' : 'TDMA 接收队列观察 · 本轮无观察机会');
 		if (measured && valid(r.wifi_bytes) && valid(r.wdma) && r.wdma<=r.frames &&
 		    [r.from_wdma,r.to_wdma,r.both].every(valid) && r.both<=Math.min(r.from_wdma,r.to_wdma) &&
 		    r.from_wdma+r.to_wdma-r.both===r.wdma) {
@@ -191,8 +215,35 @@ function rate(n) {
 }
 function difference(a,b,dt,key) {
 	if (!a || !b || !a.up || !b.up || a.name !== b.name || a.index !== b.index || !valid(a[key]) ||
-	    !valid(b[key]) || b[key] < a[key] || !Number.isFinite(dt) || dt <= 0 || dt > 15000) return null;
+	    !valid(b[key]) || b[key] < a[key] || !Number.isFinite(dt) || dt <= 0 || dt > RATE_WINDOW) return null;
 	return (b[key]-a[key])*8/(dt*1000);
+}
+
+// History is validated against the live interface by the RPC. Never turn
+// a reset, a missing direction or a long gap into negative/zero traffic.
+function rateHistory(rows, port, now) {
+	if (!port?.up || !valid(port.rx) || !valid(port.tx) || !valid(now) || !Array.isArray(rows) || rows.length>62) return [];
+	const points=[];
+	let prev;
+	for (const row of rows) {
+		if (!Array.isArray(row) || row.length!==3 || !row.every(valid)) return [];
+		const [t,rx,tx]=row;
+		if (t>now || now-t>305000 ||
+		    prev && (t<=prev[0] || rx<prev[1] || tx<prev[2])) return [];
+		// Prefer the live counter when both readings describe the same instant.
+		if (now-t<500) continue;
+		if (rx>port.rx || tx>port.tx) return [];
+		if (prev && now-t<=300000) {
+			const dt=t-prev[0];
+			points.push({t,v:dt<=RATE_WINDOW ? [(rx-prev[1])*8/(dt*1000),(tx-prev[2])*8/(dt*1000)] : [null,null]});
+		}
+		prev=row;
+	}
+	if (prev && now-prev[0]<=RATE_WINDOW)
+		points.push({t:now,v:[(port.rx-prev[1])*8/((now-prev[0])*1000),(port.tx-prev[2])*8/((now-prev[0])*1000)]});
+	else if (points.length)
+		points.push({t:now,v:[null,null]});
+	return points;
 }
 
 // Argon scrolls the content pane. Other themes scroll the document.
@@ -227,21 +278,28 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r31'});
-		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r61'});
+		const ready = new Promise(resolve => {
+			const timer = setTimeout(resolve, 3000);
+			link.onload = link.onerror = () => { clearTimeout(timer); resolve(); };
+		});
 		document.head.appendChild(link);
-		return Promise.all([readStatus(), ready]).then(r=>r[0]);
+		return Promise.all([readStatus(true), ready]).then(r=>r[0]);
 	},
 	render: function(data) {
 		const writable = L.hasViewPermission(), buttons = {}, commands = {};
 		const notice = div('dp-feedback'), saved = div('dp-feedback');
 		for (const node of [notice,saved]) node.setAttribute('role','status');
-		let state = {}, allowed = {}, busy = false, serial = 0, history = [], range = 60;
+		let state = {}, allowed = {}, busy = false, serial = 0, history = [], range = 60, baseline;
 		const mac = E('input',{placeholder:'02:00:00:00:00:01',maxlength:17,'aria-label':'MAC 地址',autocomplete:'off',spellcheck:false});
 		const port = E('select',{'aria-label':'逻辑端口'},Array.from({length:11},(_,i)=>
 			E('option',{value:String(i)},i ? 'LAN '+(i-1)+' · 位 '+i : 'WAN · 位 0')));
 		const refreshBtn = E('button',{type:'button',title:'刷新状态','aria-label':'刷新状态',class:'dp-square',
-			click:async()=>{refreshBtn.disabled=true;await refresh();refreshBtn.disabled=false;}},[icon('refresh')]);
+			click:async()=>{
+				if (busy || pending) return;
+				refreshBtn.disabled=true;
+				try { await refresh(true); } finally { refreshBtn.disabled=false; }
+			}},[icon('refresh')]);
 		const headline = div('dp-status'), updated = label(''), totals = [E('strong'),E('strong')];
 		const header = div('dp-hero',[
 			div('dp-brand',[icon('logo'),div('',[E('h2',{},'DPDK'),E('small',{},'BPI-R4 · MT7988')])]),
@@ -274,7 +332,10 @@ return view.extend({
 		const flowState=label('—'), eipState=label('—'), guardState=label('—');
 		const guardText=div(''), eipModules=div('dp-flow-grid'), eipCounters=div('dp-rules');
 		function panel(name,title,status,children) {
-			return E('details',{'class':'dp-fold dp-'+name},[
+			const attrs={'class':'dp-fold dp-'+name};
+			// Apply the responsive default once. Polling must respect manual toggles.
+			if (window.matchMedia('(min-width: 52.01rem)').matches) attrs.open='';
+			return E('details',attrs,[
 				E('summary',{},[label(title),status]),...children
 			]);
 		}
@@ -308,12 +369,13 @@ return view.extend({
 			const states={off:'已关闭',testing:'自检中',ready:'就绪',failed:'故障停用',
 				reset:'复位后停用',quarantine:'队列已隔离，需重启'};
 			const loaded=info?.loaded===true;
+			const hasSA=loaded && info.sa_valid===true && valid(info.sa) && valid(info.stale);
 			const state=loaded && typeof info.state==='string' && Object.hasOwn(states,info.state) && states[info.state];
 			const count=n=>valid(n)?num(n):'—';
 			setText(eipState,info?.loaded===false?'驱动未加载':loaded?'AES-GCM · '+(state||'—'):'—');
 			showModules([info?.af_alg===true?'已加载':info?.af_alg===false?'未检测到':'—',
 				loaded?'已加载':info?.loaded===false?'未加载':'—',
-				loaded?count(info.sa):'—',loaded?count(info.stale):'—']);
+				hasSA?count(info.sa):'—',hasSA?count(info.stale):'—']);
 			showCounters(state ? [state,bytes(info.bytes),count(info.enc),count(info.dec),
 				count(info.pending),count(info.rejected),count(info.bad_tag),count(info.faults)] : null);
 		}
@@ -403,8 +465,9 @@ return view.extend({
 			div('dp-config',[div('dp-field',[label('模式'),modeHelp.host]),select,apply])
 		]);
 		const source=E('select',{'aria-label':'统计接口',change:()=>{
-			history=[];
+			history=[]; baseline=null;
 			update(state);
+			refresh(true);
 		}});
 		function renderMode() {
 			const target=select.value;
@@ -440,62 +503,130 @@ return view.extend({
 				cancel?'取消自动恢复':stop?'恢复普通模式':running?'请先停止':target==='normal'?'已应用':reason?'未就绪':
 				key==='monitor'?'启动监测':'启动转发');
 		}
+		// Update a fixed SVG tree in place. Disconnected intervals use
+		// separate subpaths instead of generating more DOM nodes.
+		const labels=['RX','TX'].map((name,i)=>{
+			const value=E('b',{},'—');
+			legend.append(div('dp-c'+i,[label(name,'dp-dot'),value]));
+			return value;
+		});
+		const marks=[label(''),label(''),label('')], axis=div('dp-axis',marks);
+		const from=label(''), to=label('现在'), clock=div('dp-time',[from,to]);
+		const graph=svg('svg',{viewBox:'0 0 500 128',preserveAspectRatio:'none','aria-hidden':true});
+		const scale=div('dp-scale',[axis,div('dp-plot',[graph])]);
+		const series=[0,1].map(i=>{
+			const group=svg('g',{class:'dp-c'+i},graph);
+			return {
+				area:svg('path',{fill:'currentColor',opacity:'.09'},group),
+				line:svg('path',{stroke:'currentColor','stroke-width':2,fill:'none','vector-effect':'non-scaling-stroke'},group),
+				dot:svg('circle',{r:3.6,fill:'currentColor'},group)
+			};
+		});
+		let rateExpiry;
+		function currentRate() {
+			return state.ok && state.ports?.[source.value]?.up && baseline && performance.now() < baseline.until ?
+				history[history.length-1] : null;
+		}
 		function draw() {
-			const end = state.sampled;
-			const points = history.filter(p=>p.t>=end-range*1000);
-			const last = points[points.length-1];
-			legend.replaceChildren(...["RX","TX"].map((name,i)=>div('dp-c'+i,[label(name,'dp-dot'),E('b',{},rate(last?.v[i]))])));
-			chart.replaceChildren();
-			if (!points.some(p=>p.v.some(n=>n!=null))) {
-				chart.append(icon('scope'),label(!state.ok?'无法读取统计':!state.ports?.[source.value]?.up?
-					'接口未连接': '等待下一次采样'));
+			const end=history[history.length-1]?.t;
+			const latest=currentRate();
+			setText(to,latest?'现在':'上次采样');
+			for (let i=0;i<2;i++) labels[i].textContent=rate(latest?.v[i]);
+			let max=-1;
+			for (const p of history) if (end-p.t<=range*1000)
+				max=Math.max(max,p.v[0]??-1,p.v[1]??-1);
+			if (max<0) {
+				chart.replaceChildren(icon('scope'),label(!state.ok?'无法读取统计':!state.ports?.[source.value]?.up?
+					'接口未连接':'等待下一次采样'));
 				return;
 			}
-			const max = Math.max(0.2,...points.flatMap(p=>p.v));
-			const ceiling = Math.ceil(max/Math.pow(10,Math.floor(Math.log10(max))))*Math.pow(10,Math.floor(Math.log10(max)));
-			const plot = div('dp-plot'), axis = div('dp-axis');
-			const graph = svg('svg',{viewBox:'0 0 500 128',preserveAspectRatio:'none','aria-hidden':true});
-			for (let k=0;k<=2;k++) axis.append(label(num(ceiling*(2-k)/2)));
+			max=Math.max(.2,max);
+			const unit=10**Math.floor(Math.log10(max)), ceiling=Math.ceil(max/unit)*unit;
+			for (let k=0;k<3;k++) marks[k].textContent=num(ceiling*(2-k)/2);
+			from.textContent=range/60+' 分钟前';
 			for (let i=0;i<2;i++) {
-				let line='', start=null, x=0;
-				const group = svg('g',{class:'dp-c'+i},graph);
-				const finish = ()=>{
-					if (!line) return;
-					svg('path',{d:line+' L'+x+' 128 H'+start+'Z',fill:'currentColor',opacity:'.09'},group);
-					svg('path',{d:line,stroke:'currentColor','stroke-width':2,fill:'none','vector-effect':'non-scaling-stroke'},group);
-					line='';
-				};
-				for (const p of points) {
-					if (p.v[i]==null) {finish();continue;}
-					x=500*(1-(end-p.t)/(range*1000));
-					if (!line) start=x;
-					const y=126-124*p.v[i]/ceiling;
-					line+=(line?' L':'M')+x+' '+y;
-					if (p===last) svg('circle',{cx:x,cy:y,r:3.6,fill:'currentColor'},group);
+				const {area,line,dot}=series[i];
+				let d='', fill='', start=null, x=0;
+				dot.setAttribute('visibility','hidden');
+				for (const p of history) {
+					if (end-p.t>range*1000) continue;
+					if (p.v[i]==null) {
+						if (start!=null) fill+='L'+x+' 128H'+start+'Z';
+						start=null;
+						continue;
+					}
+					x=(500*(1-(end-p.t)/(range*1000))).toFixed(2);
+					const y=(126-124*p.v[i]/ceiling).toFixed(2);
+					const step=(start==null?'M':'L')+x+' '+y;
+					if (start==null) start=x;
+					d+=step; fill+=step;
+					if (p===latest) {
+						dot.setAttribute('cx',x); dot.setAttribute('cy',y);
+						dot.setAttribute('visibility','visible');
+					}
 				}
-				finish();
+				if (start!=null) fill+='L'+x+' 128H'+start+'Z';
+				area.setAttribute('d',fill);
+				line.setAttribute('d',d);
 			}
-			plot.append(graph);
-			chart.append(div('dp-scale',[axis,plot]),div('dp-time',[label(range/60+' 分钟前'),label('现在')]));
+			if (!chart.contains(scale)) chart.replaceChildren(scale,clock);
+		}
+		// One clock for both replies. A slower full status must never replace
+		// a more recent counter or overwrite the new interface after a switch.
+		function accept(key,p,at,started,seed) {
+			if (!p?.up || !valid(at) || !valid(p.rx) || !valid(p.tx)) {
+				history=[]; baseline=null;
+				return;
+			}
+			const old=baseline;
+			const same=old && old.key===key && old.name===p.name && old.index===p.index;
+			if (same && at<=old.t) return;
+			const reset=!same || p.rx<old.rx || p.tx<old.tx;
+			if (reset) history=[];
+			if (seed?.length) history=seed;
+			else if (!reset) {
+				const dt=at-old.t;
+				if (dt<500) return;
+				history.push({t:at,v:[difference(old,p,dt,'rx'),difference(old,p,dt,'tx')]});
+				while (history.length>310 || history[0]?.t<at-300000) history.shift();
+			}
+			baseline={key,name:p.name,index:p.index,up:true,t:at,rx:p.rx,tx:p.tx,until:started+RATE_WINDOW};
+			clearTimeout(rateExpiry);
+			const remaining=baseline.until-performance.now();
+			if (remaining>0) rateExpiry=setTimeout(()=>{
+				if (page.isConnected) showRates();
+			},Math.ceil(remaining));
+		}
+		function showRates() {
+			const last=currentRate();
+			for (let i=0;i<2;i++) setText(totals[i],rate(last?.v[i]));
+			draw();
 		}
 		let expiry;
+		function monitorRemaining(s) {
+			const age=s.monitor.age_ms;
+			return valid(age) ? 8000-age-(performance.now()-s.sampleStarted) : 0;
+		}
+		function checkMonitor(s) {
+			if (!page.isConnected || state!==s || s.mode!=='monitor' || !s.monitor) return;
+			clearTimeout(expiry);
+			const remaining=monitorRemaining(s);
+			if (remaining>0) {
+				expiry=setTimeout(()=>checkMonitor(s),Math.ceil(remaining));
+				return;
+			}
+			const stamp=updated.textContent;
+			update({...s,monitor:null,ppe:null,npu_milli:null});
+			updated.textContent=stamp;
+		}
 		function update(s) {
 			clearTimeout(expiry);
 			// Re-rendering the same status must not extend its lifetime.
+			if (s?.ok && !Number.isFinite(s.sampleStarted)) s={...s,sampleStarted:performance.now()};
 			if (s?.mode==='monitor' && s.monitor) {
-				if (!Number.isFinite(s.sampleStarted)) s={...s,sampleStarted:performance.now()};
-				const age=s.monitor.age_ms;
-				const remaining=valid(age) ? 8000-age-(performance.now()-s.sampleStarted) : 0;
+				const remaining=monitorRemaining(s);
 				if (remaining<=0) s={...s,monitor:null,ppe:null,npu_milli:null};
-				else {
-					expiry=setTimeout(()=>{
-						if (page.isConnected && state===s) {
-							const stamp=updated.textContent;
-							update({...s,monitor:null,ppe:null,npu_milli:null});
-							updated.textContent=stamp;
-						}
-					},remaining);
-				}
+				else expiry=setTimeout(()=>checkMonitor(s),Math.ceil(remaining));
 			}
 			const c=s?.ok?s:{}, all=c.ports||{};
 			const ports=names.map(name=>all[name]);
@@ -515,7 +646,7 @@ return view.extend({
 			// Do not reset a known interface or its rate graph during a sample gap.
 			const samePort=state.mode==='monitor' && all[last] && all[last].index===state.ports?.[last]?.index &&
 				all[last].name===state.ports?.[last]?.name;
-			const selected=monitoring?(c.monitor?.source || (samePort?last:'')):(last||c.saved_source);
+			const selected=monitoring?(c.monitor?.source || (samePort?last:c.saved_source)):(last||c.saved_source);
 			const signature=JSON.stringify(keys.map(k=>[k,all[k].name]));
 			if (c.ports && source.dataset.signature!==signature) {
 				source.replaceChildren(...keys.map(k=>E('option',{value:k},k===all[k].name?k:k.toUpperCase()+' · '+all[k].name)));
@@ -523,12 +654,15 @@ return view.extend({
 			}
 			const nextSource=keys.includes(selected)?selected:monitoring?'':keys.find(k=>all[k].sample)||keys[0]||'';
 			if (c.ports && source.value!==nextSource) source.value=nextSource;
-			const key=source.value, p=all[key], old=state.ports?.[key];
-			if (last!==key || !p || p.name!==old?.name || p.index!==old?.index) history=[];
-			if (p && valid(c.sampled) && c.sampled!==state.sampled) {
-				history.push({t:c.sampled,v:['rx','tx'].map(k=>difference(old,p,c.sampled-state.sampled,k))});
-				history=history.filter(h=>h.t>=c.sampled-300000).slice(-301);
+			const key=source.value, p=all[key];
+			if (c.ok && c.ports) {
+				accept(key,p,c.sampled,c.sampleStarted,rateHistory(c.history?.[key],p,c.sampled));
+				if (p && baseline && baseline.t>c.sampled) {
+					p.rx=baseline.rx;
+					p.tx=baseline.tx;
+				}
 			}
+			delete c.history;
 			state=c;
 			if (monitoring && c.monitor && notice.dataset.pending==='sample') {
 				notice.textContent=''; delete notice.dataset.pending;
@@ -578,7 +712,11 @@ return view.extend({
 				const hw=c.ppe;
 				if (m && valid(hw?.mib_read_bytes) && valid(hw.ct_written_bytes) && valid(hw.poll_active_owned_slots)) {
 					detail.push('PPE 累计读取 '+bytes(hw.mib_read_bytes)+' · 写回连接跟踪 '+bytes(hw.ct_written_bytes)+
-						' · 活跃槽位 '+num(hw.poll_active_owned_slots)+'（不叠加到采样流量）');
+						' · 连接跟踪槽位 '+num(hw.poll_active_owned_slots)+'（不叠加到采样流量）');
+					if (valid(hw.bridge_bytes) && valid(hw.bridge_active))
+						detail.push('累计桥接 '+bytes(hw.bridge_bytes)+' · 桥接槽位 '+num(hw.bridge_active));
+					if (hw.bridge_stale || hw.bridge_nomem)
+						detail.push('桥接绑定失效 '+(valid(hw.bridge_stale)?num(hw.bridge_stale):'—')+' · 分配失败 '+(valid(hw.bridge_nomem)?num(hw.bridge_nomem):'—'));
 					if (valid(hw.unowned_bytes)) detail.push('累计未归属 '+bytes(hw.unowned_bytes));
 					if (hw.paused || hw.quarantine) notes.push('部分 PPE 统计暂停或隔离');
 				}
@@ -594,7 +732,6 @@ return view.extend({
 				if (stats.hidden) quality.close();
 			}
 			updated.textContent=c.ok?'更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}):'刷新失败';
-			for (let i=0;i<2;i++) totals[i].textContent=rate(history[history.length-1]?.v[i]);
 			const desc = p=>!p?'—':p.up?'已连接':'未连接';
 			statusText.textContent=desc(p);
 			route.replaceChildren(...[['接收',p?.rx],['发送',p?.tx]].map(([k,v],i)=>
@@ -642,12 +779,43 @@ return view.extend({
 			renderMode();
 			mac.disabled=busy||!filter;
 			port.disabled=busy||!filter||!writable;
-			draw();
+			showRates();
 		}
-		async function refresh() {
+		async function live() {
+			const key=source.value, port=state.ports?.[key];
+			if (busy || document.hidden || !page.isConnected || !state.ok || !port?.up) return;
+			// Only the existing backend can read dpdklab in its own namespace.
+			if (key!=='lan' && key!=='wan') return pending ? undefined : refresh();
+			const started=performance.now();
+			const result=await readWithin(getRate(key),RATE_WINDOW);
+			if (busy || document.hidden || !page.isConnected || key!==source.value || !state.ok ||
+			    state.ports?.[key]!==port || !port.up || result?.name!==port.name || result.index!==port.index ||
+			    !valid(result.sampled) || !valid(result.rx) || !valid(result.tx) ||
+			    (baseline && result.sampled<=baseline.t)) return;
+			accept(key,{...result,up:true},result.sampled,started);
+			port.rx=result.rx;
+			port.tx=result.tx;
+			const cells=route.querySelectorAll('strong');
+			if (cells.length===2) {
+				setText(cells[0],bytes(port.rx));
+				setText(cells[1],bytes(port.tx));
+			}
+			const row=rows.children[Object.keys(state.ports).indexOf(key)];
+			if (row) {
+				setText(row.children[3],bytes(port.rx));
+				setText(row.children[4],bytes(port.tx));
+			}
+			showRates();
+		}
+		let lastReply=performance.now(), pending=0;
+		async function refresh(force=false) {
+			if (!page.isConnected || document.hidden) return;
 			const id=++serial;
-			const next=await readStatus();
+			pending++;
+			const next=await readStatus(force===true || !history.length || !state.ok || performance.now()-lastReply>RATE_WINDOW)
+				.finally(()=>{ pending--; });
 			if (serial!==id || !page.isConnected) return;
+			if (next?.ok) lastReply=performance.now();
 			// Read the position after the async request so scrolling during it wins.
 			const pane=scrollContainer(page), top=pane.scrollTop;
 			// A missing sample or a shorter set of counters must not collapse
@@ -718,7 +886,18 @@ return view.extend({
 			div('dp-card dp-block',[div('dp-head',[E('h3',{},'接口状态'),updated]),table]),filterPanel]);
 		update(data);
 		restoreOnReload(page);
-		poll.add(refresh,5);
+		poll.add(live,1);
+		poll.add(()=>pending || busy ? undefined : refresh(),5);
+		document.addEventListener('visibilitychange',function resume() {
+			if (!page.isConnected) document.removeEventListener('visibilitychange',resume);
+			else if (!document.hidden) {
+				checkMonitor(state);
+				showRates();
+				if (!busy && !pending && poll.active()) refresh(true);
+			}
+		});
+		if (!history.length && state.ports?.[source.value]?.up)
+			setTimeout(()=>{ if (!history.length && !busy) refresh(); },800);
 		return page;
 	}
 });

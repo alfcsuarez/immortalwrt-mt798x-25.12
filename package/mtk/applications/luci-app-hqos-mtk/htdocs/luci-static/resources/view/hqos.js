@@ -176,6 +176,9 @@ return view.extend({
 		s.anonymous = true;
 		o = s.option(form.Flag, 'enabled', _('Habilitar control de velocidad'));
 		o.default = '0'; o.rmempty = false;
+		o = s.option(form.Flag, 'fq_codel', _('Gestión activa de colas por software (FQ-CoDel)'));
+		o.default = '0'; o.rmempty = false;
+		o.description = _('Solo gestiona la latencia de cola en reglas limitadas por software; no modifica las colas hardware ni las marcas de desvío.');
 		o = s.option(form.ListValue, 'lan', _('Red LAN'));
 		o.rmempty = false;
 		interfaces.forEach(function(item) { if (item.interface !== 'loopback') o.value(item.interface, item.interface + (item.l3_device ? ' · ' + item.l3_device : '')); });

@@ -35,6 +35,17 @@ Subject: [PATCH] netfilter: nft_flow_offload: add ttl learning flow
  #ifdef CONFIG_NF_CONNTRACK_EVENTS
  	NF_CT_EXT_ECACHE,
  #endif
+@@ -39,8 +40,8 @@ enum nf_ct_ext_id {
+ /* Extensions: optional stuff which isn't permanently in struct. */
+ struct nf_ct_ext {
+-	u8 offset[NF_CT_EXT_NUM];
+-	u8 len;
++	u16 offset[NF_CT_EXT_NUM];
++	u16 len;
+ 	char data[] __aligned(8);
+ };
+ 
+ static inline bool __nf_ct_ext_exist(const struct nf_ct_ext *ext, u8 id)
 --- /dev/null
 +++ b/include/net/netfilter/nf_conntrack_ttl.h
 @@ -0,0 +1,44 @@
@@ -128,14 +139,35 @@ Subject: [PATCH] netfilter: nft_flow_offload: add ttl learning flow
  #ifdef CONFIG_NF_CONNTRACK_EVENTS
  	[NF_CT_EXT_ECACHE] = sizeof(struct nf_conntrack_ecache),
  #endif
-@@ -70,6 +72,7 @@ static __always_inline unsigned int tota
+@@ -62,7 +64,7 @@ static __always_inline unsigned int total_extension_size(void)
+ static __always_inline unsigned int total_extension_size(void)
+ {
+ 	/* remember to add new extensions below */
+-	BUILD_BUG_ON(NF_CT_EXT_NUM > 10);
++	BUILD_BUG_ON(NF_CT_EXT_NUM > 12); /* upstream plus QoS and TTL */
+ 
+ 	return sizeof(struct nf_ct_ext) +
+ 	       NF_CT_EXT_TYPE_SIZE(struct nf_conn_help)
+@@ -71,6 +73,8 @@ static __always_inline unsigned int total_extension_size(void)
  #endif
- 		+ sizeof(struct nf_conn_seqadj)
- 		+ sizeof(struct nf_conn_acct)
-+		+ sizeof(struct nf_conn_ttl)
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_seqadj)
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_acct)
++		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_qos)
++		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_ttl)
  #ifdef CONFIG_NF_CONNTRACK_EVENTS
- 		+ sizeof(struct nf_conntrack_ecache)
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conntrack_ecache)
  #endif
+@@ -100,8 +104,8 @@ void *nf_ct_ext_add(struct nf_conn *ct, enum nf_ct_ext_id id, gfp_t gfp)
+ 	/* Conntrack must not be confirmed to avoid races on reallocation. */
+ 	WARN_ON(nf_ct_is_confirmed(ct));
+ 
+-	/* struct nf_ct_ext uses u8 to store offsets/size */
+-	BUILD_BUG_ON(total_extension_size() > 255u);
++	/* The aligned MTK extension set can exceed 255 bytes. */
++	BUILD_BUG_ON(total_extension_size() > U16_MAX);
+ 
+ 	if (ct->ext) {
+ 		const struct nf_ct_ext *old = ct->ext;
 --- a/net/netfilter/nf_conntrack_netlink.c
 +++ b/net/netfilter/nf_conntrack_netlink.c
 @@ -43,6 +43,7 @@

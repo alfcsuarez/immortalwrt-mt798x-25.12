@@ -35,6 +35,50 @@ load_hnat_module() {
 	hnat_module_loaded || try_modprobe "mtkhnat" "mediatek_hnat"
 }
 
+# A backported HNAT can use different IDs on the same kernel release.
+# Prefer the running driver. Never reinterpret an unknown declared ABI.
+hnat_setting_command_ids() {
+	local hnat_path="${1:-/sys/kernel/debug/hnat}"
+	local abi schema
+
+	HNAT_IPV6_CMD=
+	HNAT_BIND_RATE_CMD=
+	if [ -e "$hnat_path/control_abi" ]; then
+		abi=$(cat "$hnat_path/control_abi" 2>/dev/null) || return 1
+		schema=$(printf '%s\n' "$abi" | sed -n 's/^schema=//p')
+		[ "$schema" = 1 ] || return 1
+		HNAT_IPV6_CMD=$(printf '%s\n' "$abi" | sed -n 's/^ipv6_command=//p')
+		HNAT_BIND_RATE_CMD=$(printf '%s\n' "$abi" | sed -n 's/^bind_rate_command=//p')
+	else
+		# Require positive evidence before writing on pre-ABI firmware.
+		case "$(uname -r)" in
+		6.6.*|6.12.*) ;;
+		*) return 1 ;;
+		esac
+		if [ -e "$hnat_path/fallback_stats" ] || [ -e "$hnat_path/roaming" ] ||
+		   [ -e "$hnat_path/flow_deltas" ]; then
+			[ -e "$hnat_path/fallback_stats" ] && [ -e "$hnat_path/roaming" ] &&
+				[ -e "$hnat_path/flow_deltas" ] || return 1
+			[ ! -e "$hnat_path/mcast_hook_toggle" ] && [ ! -e "$hnat_path/l2br_toggle" ] &&
+				[ ! -e "$hnat_path/dpi_using" ] || return 1
+			HNAT_IPV6_CMD=8
+			HNAT_BIND_RATE_CMD=11
+		elif [ -e "$hnat_path/mcast_hook_toggle" ] &&
+		     [ -e "$hnat_path/l2br_toggle" ] && [ -e "$hnat_path/dpi_using" ]; then
+			HNAT_IPV6_CMD=11
+			HNAT_BIND_RATE_CMD=1
+		else
+			return 1
+		fi
+	fi
+	case "$HNAT_IPV6_CMD:$HNAT_BIND_RATE_CMD" in
+	8:11|11:1) return 0 ;;
+	esac
+	HNAT_IPV6_CMD=
+	HNAT_BIND_RATE_CMD=
+	return 1
+}
+
 # >>> NEW: 只关真正会残留硬件状态的开关
 disable_hnat_runtime() {
 	local hnat_path="${1:-/sys/kernel/debug/hnat}"
@@ -231,17 +275,28 @@ start_service() {
 		# 一、与 hook_toggle 无关的全局开关（无论总闸开或关都写）
 		# =========================================================
 
-		# 1.1 更新 hnat counter 到 nf_conntrack（hnat_setting 7）
-		local fastpath_mh_update_nfct
-		config_get_bool "fastpath_mh_update_nfct" "config" "fastpath_mh_update_nfct" "1"
-		hwrite "$hnat_path/hnat_setting" "7 $fastpath_mh_update_nfct" || \
-			logger -t turboacc "WARNING: failed to write hnat_setting (nfct update)"
+		local guest_cmd macvlan_cmd fastpath_ppe_gmac_cpu_port
+		if ! hnat_setting_command_ids "$hnat_path"; then
+			logger -t turboacc "WARNING: unknown HNAT control ABI"
+			HNAT_IPV6_CMD=
+		elif [ "$HNAT_IPV6_CMD" = 8 ]; then
+			# Command 10 controls DSCP on this driver, not the CPU port.
+			guest_cmd=9
+			macvlan_cmd=12
+		else
+			guest_cmd=12
+			macvlan_cmd=14
+			config_get fastpath_ppe_gmac_cpu_port config fastpath_ppe_gmac_cpu_port 0
+			hwrite "$hnat_path/hnat_setting" "10 $fastpath_ppe_gmac_cpu_port" || \
+				logger -t turboacc "WARNING: failed to write hnat_setting (PPE cpu port)"
+		fi
 
-		# 1.2 PPE 默认 CPU 端口（ADMA:0, TDMA/TOPS:10, hnat_setting 10）
-		local fastpath_ppe_gmac_cpu_port
-		config_get "fastpath_ppe_gmac_cpu_port" "config" "fastpath_ppe_gmac_cpu_port" "0"
-		hwrite "$hnat_path/hnat_setting" "10 $fastpath_ppe_gmac_cpu_port" || \
-			logger -t turboacc "WARNING: failed to write hnat_setting (PPE cpu port)"
+		if [ -n "$HNAT_IPV6_CMD" ]; then
+			local fastpath_mh_update_nfct
+			config_get_bool "fastpath_mh_update_nfct" "config" "fastpath_mh_update_nfct" "1"
+			hwrite "$hnat_path/hnat_setting" "7 $fastpath_mh_update_nfct" || \
+				logger -t turboacc "WARNING: failed to write hnat_setting (nfct update)"
+		fi
 
 		# 1.3 MAP-E / DS-Lite 切换（mape_toggle）
 		#     注意：这个和 464XLAT 是互斥的两种隧道技术
@@ -320,14 +375,16 @@ start_service() {
 			config_get_bool fastpath_mh_eth_hnat_macvlan "config" "fastpath_mh_eth_hnat_macvlan" "0"
 			config_get fastpath_mh_eth_hnat_bind_rate "config" "fastpath_mh_eth_hnat_bind_rate" "30"
 
-			hwrite "$hnat_path/hnat_setting" "11 $fastpath_mh_eth_hnat_v6" || \
-				logger -t turboacc "WARNING: failed to write hnat_setting (IPv6)"
-			hwrite "$hnat_path/hnat_setting" "12 $fastpath_mh_eth_hnat_guest" || \
-				logger -t turboacc "WARNING: failed to write hnat_setting (guest network)"
-			hwrite "$hnat_path/hnat_setting" "14 $fastpath_mh_eth_hnat_macvlan" || \
-				logger -t turboacc "WARNING: failed to write hnat_setting (macvlan/wan)"
-			hwrite "$hnat_path/hnat_setting" "1 $fastpath_mh_eth_hnat_bind_rate" || \
-				logger -t turboacc "WARNING: failed to write hnat_setting (binding threshold)"
+			if [ -n "$HNAT_IPV6_CMD" ]; then
+				hwrite "$hnat_path/hnat_setting" "$HNAT_IPV6_CMD $fastpath_mh_eth_hnat_v6" || \
+					logger -t turboacc "WARNING: failed to write hnat_setting (IPv6)"
+				hwrite "$hnat_path/hnat_setting" "$guest_cmd $fastpath_mh_eth_hnat_guest" || \
+					logger -t turboacc "WARNING: failed to write hnat_setting (guest network)"
+				hwrite "$hnat_path/hnat_setting" "$macvlan_cmd $fastpath_mh_eth_hnat_macvlan" || \
+					logger -t turboacc "WARNING: failed to write hnat_setting (macvlan/wan)"
+				hwrite "$hnat_path/hnat_setting" "$HNAT_BIND_RATE_CMD $fastpath_mh_eth_hnat_bind_rate" || \
+					logger -t turboacc "WARNING: failed to write hnat_setting (binding threshold)"
+			fi
 
 			logger -t turboacc "engine=mediatek_hnat eth=$fastpath_mh_eth_hnat v6=$fastpath_mh_eth_hnat_v6 " \
 				"bind_rate=$fastpath_mh_eth_hnat_bind_rate l2br=$fastpath_mh_eth_hnat_l2br " \

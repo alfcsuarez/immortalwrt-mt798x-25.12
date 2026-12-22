@@ -80,8 +80,8 @@ unknown per-link MCS/NSS/GI. Legacy WEXT entries have no MLO metadata.
 +				         a->mld_mac[3], a->mld_mac[4], a->mld_mac[5]);
 +				blobmsg_add_string(&buf, "mld_mac", mld_mac);
 +				if (a->mlo_link_id < 3)
-+					blobmsg_add_u8(&buf, "mlo_link_index", a->mlo_link_id);
-+				blobmsg_add_u8(&buf, "mlo_num_links", a->mlo_num_links);
++					blobmsg_add_u32(&buf, "mlo_link_index", a->mlo_link_id);
++				blobmsg_add_u32(&buf, "mlo_num_links", a->mlo_num_links);
 +
 +				mlo = blobmsg_open_array(&buf, "mlo_links");
 +				for (j = 0; j < 3; j++) {
@@ -92,7 +92,7 @@ unknown per-link MCS/NSS/GI. Legacy WEXT entries have no MLO metadata.
 +						continue;
 +
 +					link = blobmsg_open_table(&buf, NULL);
-+					blobmsg_add_u8(&buf, "link_index", j);
++					blobmsg_add_u32(&buf, "link_index", j);
 +					rate = blobmsg_open_table(&buf, "rx");
 +					rpc_iwinfo_add_rateinfo(&a->mlo_rx_rate[j]);
 +					blobmsg_close_table(&buf, rate);

@@ -7,11 +7,12 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mtk_npu
-PKG_RELEASE:=35
+PKG_RELEASE:=66
 PKG_BUILD_DEPENDS:=pce
 PKG_FILE_DEPENDS:=$(CURDIR)/src/ $(CURDIR)/firmware/
 SCAN_DEPS = *.mk Config*.in
 
+PKG_CONFIG_DEPENDS += CONFIG_KERNEL_MTK_WDMA_SHADOW
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/package-defaults.mk
 
@@ -53,6 +54,7 @@ define Build/InstallDev
 endef
 
 define Build/Compile
+	$(call Build/UnicastFirmware)
 	$(call Build/MirrorFirmware)
 	$(if $(filter y,$(CONFIG_MTK_NPU_24_10_TUNNEL_BACKEND)),\
 		$(if $(filter y,$(CONFIG_MTK_NPU_HNAT)),true,\

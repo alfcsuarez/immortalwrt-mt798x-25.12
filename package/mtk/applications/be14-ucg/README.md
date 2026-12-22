@@ -21,13 +21,15 @@ config agent 'main'
 
 ## 在 UniFi 查看 Wi-Fi 客户端
 
-在 UniFi 的「设置 → WiFi」中，将与 R4 实际 SSID 同名的 WLAN 分配给这台 AP，并选择对应频段。例如，查看连接 `ImmortalWrt-5G` 的终端时，使用 5 GHz。UCG 下发配置后，代理按频段和完整 SSID 匹配 WLAN 编号，再通过 `iwinfo assoclist` 逐个 BSSID 上报关联终端。这个过程只读取 R4 的无线配置。页面可以显示终端 MAC、信号和速率。R4 能解析主机信息时还会上报 IP 和主机名。
+R4 通过 `iwinfo assoclist` 逐个 BSSID 读取关联终端，并向已配对的控制器上报信号、速率及可确认的地址信息。对于已绑定的受管接口，代理核对本机配置、运行状态、频段、完整 SSID 和控制器分配的 WLAN 编号。只读取状态不会触发重新配置。
+
+本地创建的 SSID 可上报关联终端、实测速率和无线计数。同名的控制器 WLAN 不赋予本地接口 WLAN ID。本地 MLO 还须核实配置、实际生效的多链路组、桥域、加密方式、关联代次和唯一建立链路。网络接口状态暂时缺测时，若配置或在线端口能确定逻辑网络对应的设备，且两次驱动采样确认了同一网桥、VLAN 和关联，可保留各链路的实测 PHY 速率和计数，省略 IP 和主机名。网络明确停用、切换中或归属冲突时不据此恢复 MLO 关联。控制器是否保存和展示这些字段还需对照同一时窗的回读。这里不导入应用或网站历史。
 
 对于 MLO 终端，代理在每个实际关联的 BSSID 下发送链路 MAC、同一 MLD 地址及本链路的计数。UniFi Network 根据 MLD 合并客户端，射频关联数按频段统计。连接同一 SSID 的普通终端单独上报。LuCI 可以显示 DNS-SD 发现的设备型号，只有手动指定的型号作为自定义指纹发送给 UCG。主机名保留其独立来源。
 
-在 R4 执行 `be14-ucg-status` 可以核对匹配结果。每行显示本机 SSID、关联终端数和 WLAN 匹配状态。`no matching assignment` 表示已收到控制器的配置，但在该频段没有与本机 SSID 同名的可用 WLAN。把同名 WLAN 分配给这台 E7，保存后再次检查，状态应变为 `matched`。若显示 `awaiting controller WLAN settings`，代理还在等待已配对控制器的 WLAN 配置。
+在 R4 执行 `be14-ucg-status` 核对本机 SSID、关联数和 WLAN 匹配状态。`local (no WLAN ID)` 表示本地接口，`matched` 表示已核对受管 WLAN，`binding unconfirmed` 表示当前配置不足以确定归属。受管接口缺少分配或编号不符时，请在 UniFi 的「设置 → WiFi」核对这台 AP 的 WLAN、频段及绑定。`awaiting controller WLAN settings` 表示仍在等待控制器配置。
 
-代理上报每个活动 BSSID 的运行信道、可读取的运行带宽和无线接口累计收发字节。状态里的 `netifd` 显示已应用的带宽配置，`operating MHz` 显示驱动读数，`?` 表示暂时无法读取。UniFi 根据连续两次字节读数计算流量速率。对于 6 GHz，要在 UCG 看到该频段的终端，请把同名的 6 GHz WLAN 分配给这台 AP，并选择与 R4 一致的 WPA3 个人或增强开放式加密。
+代理上报每个活动 BSSID 的运行信道、可读取的运行带宽和无线接口累计收发字节。状态里的 `netifd` 显示已应用的带宽配置，`operating MHz` 显示驱动读数，`?` 表示暂时无法读取。UniFi 根据连续两次字节读数计算流量速率。受管的 6 GHz WLAN 需要在控制器与 R4 上使用一致的频段和加密方式。
 
 要在 UCG 查看每台终端使用的应用，可以把一个测试 SSID 在 R4 上桥接到独立 VLAN，在上联网口放行该标签，并由 UCG 提供 DHCP 和默认网关。R4 对这个 VLAN 保留终端源地址，UCG 的「流量识别」即可分析经过网关的连接。在 UCG 按测试手机的 IP 核对应用和流量。R4 上的代理隧道若把流量封装到外部节点，UCG 在这条路径上看到的是隧道端点。[UniFi 流量识别说明](https://help.ui.com/hc/en-us/articles/12570783535383-UniFi-Gateway-Traffic-and-Device-Identification)
 
@@ -77,3 +79,7 @@ UCG 可按 SSID 下发 BSS 转换（802.11v）、UAPSD、DTIM、组密钥更新�
 1. 在 Cloud Gateway Fiber 的 UniFi Network 11.1.50 上，确认 R4 的管理 MAC 从「等待采用」变为「在线」。
 2. 重启 R4，确认相同设备记录自动在线，并显示 2.4、5、6 GHz 三个无线电。
 3. 在 UCG 修改绑定的测试 SSID。用另一台支持对应频段的终端扫描并连接新名称，核对 BSSID 和连接频段。R4 上可用 `ubus call network.wireless status` 确定接口，再用 `iwinfo <接口名> info` 交叉检查。
+
+## 统计字段核对
+
+已配对后用 `be14-ucg-status --report` 查看最近 120 秒内经保护的回执所对应的 AP 报告概况。`measured_links` 统计双向字节计数齐全的链路，`rx_rate_links` 和 `tx_rate_links` 分别统计带接收和发送 PHY 速率的链路。未上报任何终端表时这三项为空。计数不能证明控制器已经保存字段。最近一份带无线配置的回执特征最多保留 24 小时，缺测会省略。`dpi`、`flow`、`site` 仅说明配置键名含对应标记，不能证明功能已开启或控制器能接收统计。仅在本机受限的运行时文件中暂存桥、链路和 MLD 地址关系，供 Traffic 验证。上报格式与 WLAN 配置保持原样。

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -12,9 +13,9 @@ from zlib import crc32
 import build
 
 ROOT = Path(__file__).resolve().parent
-SITE = 0x5b7f
-SOURCES = '92ca0b5d740073518468a4ba00f00f527502a4e11731f5c323b8bbfd44610eef'
-EXPECTED = '2e0a44d512aa963c46a4c9fbe20bace33473b0a5190d8bf2ae7964dad0f4ea23'
+SITE = 0x5ca3
+SOURCES = 'd7b8595cb6934c36f3722a1881184c8a30ab71b127804bda15dff7f1b8efb6ec'
+EXPECTED = '01ec10d7ac086403eb97c55a60798ee037121797c8c2d095bd96c32b0c3d71a7'
 
 
 def assemble(prefix, tmp):
@@ -22,9 +23,23 @@ def assemble(prefix, tmp):
         subprocess.run([prefix + tool, *args], cwd=tmp, check=True)
 
     for src in ('tdma.S', 'tdma.c'):
-        run('gcc', '-Os', '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
+        # Keep the RX entry at the previous 112 bytes with dc233c SDK 0.17.
+        run('gcc', '-Os', '-fno-tree-dominator-opts', '-fno-tree-loop-optimize',
+            '-fno-tree-forwprop', '-fno-code-hoisting', '-fno-thread-jumps',
+            '-save-temps=obj', '-fstack-usage',
+            '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
             '-ffreestanding', '-fno-builtin', '-fno-jump-tables', '-nostdlib',
-            '-Wall', '-Werror', '-c', ROOT / src, '-o', src + '.o')
+            '-Wall', '-Wframe-larger-than=80', '-Werror', '-c', ROOT / src, '-o', src + '.o')
+    # Frame warnings exclude ABI overhead. Require a single leaf and
+    # include the Xtensa register window in the stock RX stack budget.
+    usage = (Path(tmp) / 'tdma.c.su').read_text().splitlines()
+    if len(usage) != 1 or not usage[0].endswith(':observe_rx\t112\tstatic'):
+        raise SystemExit('unexpected RX call or stack usage')
+    # Only the vendor dispatch stub uses sub-word accesses. Use the
+    # compiler output here, since the linked text also embeds literals.
+    asm = (Path(tmp) / 'tdma.c.s').read_text()
+    if re.search(r'(?m)^\s*(?:l8ui|l16ui|l16si|s8i|s16i)\b', asm):
+        raise SystemExit('RX observer must use word-only memory accesses')
     run('ld', '--no-relax', '-T', ROOT / 'tdma.ld', 'tdma.S.o', 'tdma.c.o', '-o', 'rx.elf')
     code = b''
     for part in ('rxsite', 'rxtap'):
@@ -39,12 +54,12 @@ def image(original, code):
     hdr = bytearray(original[:112])
     off = 112 + sum((struct.unpack_from('<I', hdr, i)[0] + 31) & ~31 for i in (52, 68))
     if (struct.unpack_from('<I', hdr, 84)[0] != 0xe000 or
-            original[off+SITE-5:off+SITE+6].hex() != '0c1a257e03167aff30e603' or
-            not 3 < len(code) <= 4099):
+            original[off+SITE-5:off+SITE+6].hex() != '0c1aa59603167aff30e603' or
+            not 3 < len(code) <= 5123):
         raise ValueError('RX task or reserved SRAM layout changed')
     payload = bytearray(original[112:off+0xe000])
     payload[off-112+SITE:off-112+SITE+3] = code[:3]
-    payload += code[3:].ljust(4096, b'\0') + bytes(4096)
+    payload += code[3:].ljust(5120, b'\0') + bytes(3072)
     payload += original[off+0xe000:].replace(b'cx0-net-v6-', b'cx0-rxt-v6-')
     struct.pack_into('<I', hdr, 84, 0x10000)
     struct.pack_into('<4I', hdr, 32, crc32(hdr[48:]), len(payload), crc32(payload), 112+len(payload))

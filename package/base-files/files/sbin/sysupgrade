@@ -275,16 +275,23 @@ create_backup_archive() {
 
 	v "Saving config files..."
 	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
-	sed -i -e 's,^/,,' "$CONFFILES"
+	# Do not append stale copies of the members generated below.
+	sed -i -e 's,^/,,' -e '\,^etc/uci-defaults/10_disable_services$,d' "$CONFFILES" || return 1
+	if [ "$SAVE_INSTALLED_PKGS" -eq 1 ]; then
+		sed -i '\,^etc/backup/installed_packages\.txt$,d' "$CONFFILES" || return 1
+	fi
 	set -o pipefail
 	{
 		local ret=0
 
 		if [ $ret -eq 0 ]; then
 			for service in /etc/init.d/*; do
-				if ! $service enabled >/dev/null 2>&1; then
-				disabled="$disabled$service disable\n"
-				fi
+				[ -f "$service" ] && [ -x "$service" ] || continue
+				# Only rc.common status 1 means disabled. Ignore failed probes.
+				"$service" enabled >/dev/null 2>&1 || {
+					[ "$?" -eq 1 ] || continue
+					disabled="$disabled$service disable\n"
+				}
 			done
 			disabled="$disabled\nexit 0"
 			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" "$(date -r /etc/rc.d "+%s")" || ret=1
@@ -336,7 +343,9 @@ create_backup_archive() {
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
-	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
+	if [ "$SAVE_INSTALLED_PKGS" -eq 1 ] && ! grep -Fxq "$INSTALLED_PACKAGES" "$CONFFILES"; then
+		echo "$INSTALLED_PACKAGES" >> "$CONFFILES"
+	fi
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"
 	exit 0
@@ -423,12 +432,6 @@ elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 else
 	[ $TEST -eq 1 ] || rm -f "$CONF_TAR"
 	export SAVE_CONFIG=0
-fi
-
-# A dry run only has an archive to validate when -f supplied one.
-if [ "$SAVE_CONFIG" -eq 1 ] && { [ $TEST -eq 0 ] || [ -n "$CONF_IMAGE" ]; } &&
-   type platform_check_backup >/dev/null 2>&1; then
-	platform_check_backup "$IMAGE" "$CONF_TAR" || exit 1
 fi
 
 if [ $TEST -eq 1 ]; then

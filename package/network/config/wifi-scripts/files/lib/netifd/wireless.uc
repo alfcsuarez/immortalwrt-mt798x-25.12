@@ -1,7 +1,7 @@
 'use strict';
 
 import * as ubus from "ubus";
-import { realpath } from "fs";
+import { realpath, popen } from "fs";
 import {
 	handler_load, handler_attributes,
 	parse_attribute_list, parse_bool, parse_array,
@@ -82,19 +82,76 @@ function mlo_vif_macaddr(config, dev_names, dev_name)
 		config.macaddr = macaddr;
 }
 
+// Read physical dependencies once per config generation. Leave unrecognized
+// radios and other drivers in their original positions.
+function mtwifi_order(devices)
+{
+	for (let _, dev in devices) {
+		if (dev.config.type != "mtwifi")
+			continue;
+
+		let p = popen("/sbin/l1util order");
+		if (!p)
+			break;
+		let data = p.read("all");
+		if (p.close() != 0 || !data)
+			break;
+		try {
+			let order = json(data);
+			if (type(order) == "object")
+				return order;
+		} catch (e) {}
+		break;
+	}
+	return {};
+}
+
+function ordered_names(devices, down)
+{
+	let names = keys(devices);
+	let order = wireless.order;
+	let known = filter(names, name => order?.[name] != null &&
+		(devices[name].data ?? devices[name]).config.type == "mtwifi");
+	sort(known, (a, b) => {
+		let diff = order[a].card - order[b].card || order[a].slot - order[b].slot;
+		return down ? -diff : diff;
+	});
+
+	let i = 0;
+	return map(names, name => index(known, name) >= 0 ? known[i++] : name);
+}
+
 function update_config(new_devices, mlo_vifs)
 {
 	wireless.mlo = mlo_vifs;
 	hostapd_update_mlo();
 	supplicant_update_mlo();
 
-	for (let name, dev in wireless.devices)
+	for (let name in ordered_names(wireless.devices, true))
 		if (!new_devices[name])
-			dev.destroy();
+			wireless.devices[name].destroy();
 
-	for (let name, dev in new_devices) {
+	wireless.order = mtwifi_order(new_devices);
+	// A temporary failure reading L1 must not erase a dependency in
+	// flight. Keep a known mapping for surviving MTK radios only.
+	if (!length(wireless.order)) {
+		for (let name, dev in new_devices) {
+			let previous = wireless.devices[name];
+			if (dev.config.type == "mtwifi" && previous?.slot)
+				wireless.order[name] = previous.slot;
+		}
+	}
+	for (let name in ordered_names(new_devices)) {
+		let dev = new_devices[name];
 		let cur_dev = wireless.devices[name];
 		if (cur_dev) {
+			// Do not retarget an outstanding removal to a different owner.
+			if ((cur_dev.delete || cur_dev.readded) && cur_dev.data.config.type == "mtwifi" &&
+			    (dev.config.type != "mtwifi" || !cur_dev.slot ||
+			     cur_dev.slot.card != wireless.order[name]?.card ||
+			     cur_dev.slot.slot != wireless.order[name]?.slot))
+				continue;
+			cur_dev.slot = wireless.order[name];
 			cur_dev.update(dev);
 			continue;
 		}
@@ -104,6 +161,7 @@ function update_config(new_devices, mlo_vifs)
 		if (!cur_dev)
 			continue;
 
+		cur_dev.slot = wireless.order[name];
 		wireless.devices[name] = cur_dev;
 	}
 }
@@ -353,9 +411,9 @@ function config_init(uci)
 
 function config_start()
 {
-	for (let name, dev in wireless.devices)
-		if (dev.autostart)
-			dev.start();
+	for (let name in ordered_names(wireless.devices))
+		if (wireless.devices[name].autostart)
+			wireless.devices[name].start();
 
 }
 
@@ -412,7 +470,7 @@ const wdev_args = {
 	device: ""
 };
 
-function wdev_call(req, cb)
+function wdev_call(req, cb, down)
 {
 	let dev = req.args.device;
 	if (dev) {
@@ -423,8 +481,8 @@ function wdev_call(req, cb)
 		return cb(dev);
 	}
 
-	for (let name, dev in wireless.devices)
-		cb(dev);
+	for (let name in ordered_names(wireless.devices, down))
+		cb(wireless.devices[name]);
 
 	return 0;
 }
@@ -479,7 +537,7 @@ const ubus_obj = {
 			return wdev_call(req, (dev) => {
 				dev.stop();
 				return 0;
-			});
+			}, true);
 		}
 	},
 	retry: {

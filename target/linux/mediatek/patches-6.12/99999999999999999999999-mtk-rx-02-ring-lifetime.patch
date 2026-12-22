@@ -1,0 +1,64 @@
+Subject: [PATCH] net: mediatek: unwind partial rings and clear stale SRAM state
+
+A failed setup can leave an allocated data array or partially filled RX
+ring. Release only buffers owned by the ring and never unmap a page
+pool mapping as a streaming allocation. A valid 36-bit DMA address can
+have a zero low word.
+
+Forget the SRAM range on teardown. Check the same full frame limit at
+XDP attach as on MTU changes, considering every GMAC that shares this
+RX ring. Limit the advertised descriptor capacity to the mapped page.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3520,10 +3520,11 @@
+ 	if (!ring->data)
+ 		return -ENOMEM;
+ 
+-	/* Teardown must cover buffers allocated before a later failure. */
++	/* The zeroed data array identifies each successfully mapped slot. */
+ 	ring->dma_size = rx_dma_size;
+-
+-	if (mtk_page_pool_enabled(eth) && rcu_access_pointer(eth->prog))  {
++	ring->in_sram = false;
++
++	if (mtk_page_pool_enabled(eth) && rcu_access_pointer(eth->prog)) {
+ 		struct page_pool *pp;
+ 
+ 		pp = mtk_create_page_pool(eth, &ring->xdp_q, ring_no,
+@@ -3535,6 +3536,9 @@
+ 		}
+ 
+ 		ring->page_pool = pp;
++		/* Do not advertise a jumbo buffer for an order-0 pool page. */
++		ring->buf_size = min_t(unsigned int, ring->buf_size,
++				       MTK_PP_MAX_BUF_SIZE);
+ 	}
+ 
+ 	offset = tx_ring_size * (dma_addr_t)eth->soc->tx.desc_size +
+@@ -3672,8 +3676,12 @@
+ 		dma_free_coherent(eth->dma_dev,
+ 				  ring->dma_size * eth->soc->rx.desc_size,
+ 				  ring->dma, ring->phys);
+-		ring->dma = NULL;
+-	}
++	}
++	/* An SRAM-backed ring must also forget its old descriptor range. */
++	ring->dma = NULL;
++	ring->phys = 0;
++	ring->dma_size = 0;
++	ring->in_sram = false;
+ 
+ 	if (ring->page_pool) {
+ 		if (xdp_rxq_info_is_reg(&ring->xdp_q))
+@@ -4874,7 +4882,8 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	if (dev->mtu > MTK_PP_MAX_BUF_SIZE) {
++	if (prog && mtk_max_gmac_mtu(eth) + MTK_RX_ETH_HLEN >
++	    MTK_PP_MAX_BUF_SIZE) {
+ 		NL_SET_ERR_MSG_MOD(extack, "MTU too large for XDP");
+ 		return -EOPNOTSUPP;
+ 	}

@@ -170,8 +170,11 @@ local function station_table(stations, hosts, ap)
     local rows, seen = {}, {}
     for _, sta in ipairs(stations) do
         local mac = type(sta.mac) == "string" and sta.mac:lower() or ""
+        -- Preserve duplicate evidence for InformIdentity.finish(). Picking
+        -- the first row can attach a stale PHY sample to the current peer.
         if mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") and mac ~= "00:00:00:00:00:00"
-            and tonumber(mac:sub(1, 2), 16) % 2 == 0 and not seen[mac] then
+            and tonumber(mac:sub(1, 2), 16) % 2 == 0
+            and (req.op == "snapshot" or req.op == "overview" or not seen[mac]) then
             seen[mac] = true
             local host = hosts[mac] or {}
             local override = label(cursor:get("be14_ucg", "client_" .. mac:gsub(":", ""), "model"))
@@ -197,9 +200,13 @@ local function station_table(stations, hosts, ap)
                 local stats = sta[dir] or {}
                 row[dir .. "_bytes"] = stats.bytes
                 row[dir .. "_packets"] = stats.packets
-                if stats.mcs then row[dir .. "_mcs"] = stats.mcs end
-                if type(stats.nss) == "number" and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
                 local mode, contradictory = sampled_phy(stats)
+                -- MTK clears rate, NSS and MCS together on an invalid HE/EHT
+                -- tuple. A real MCS 0 can still be present without a bitrate.
+                local unknown = req.op == "snapshot" and mode and mode[1] >= 6
+                    and stats.nss == 0 and stats.rate == 0 and stats.mcs == 0
+                if stats.mcs and not unknown then row[dir .. "_mcs"] = stats.mcs end
+                if type(stats.nss) == "number" and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
                 if mode then
                     row[mode[2]] = true
                     if req.op == "overview" then row[dir .. "_wifi"] = mode[1] end
@@ -387,7 +394,10 @@ local function fixed_network(cfg, applied, ordinary)
                 or k == "auth_server" or k == "auth_servers" or k == "wpa_psk_file" or k == "wpa_psk_radius"
                 or k == "hostapd_options" or k == "hostapd_bss_options" or k == "psk_file" or k == "sae_password" or k == "sae_password_file" or k == "ppsk"
                 or k == "per_sta_vif" or k == "wds" or k == "mwds" or k == "mac_repeater") then
-                local off = ordinary and k == "mac_repeater" and v == "false" and applied[k] == false
+                -- For inform, accept the same explicit disabled state as L3
+                -- only when netifd independently confirms the boolean.
+                local off = (ordinary or req.op == "snapshot") and k == "mac_repeater"
+                    and v == "false" and applied[k] == false
                 if not off and v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
             end
         end
@@ -406,6 +416,35 @@ local function iface_disabled(value)
     -- netifd also accepts the common UCI spellings beyond mtwifi_defs' "1".
     local text = type(value) == "string" and value:lower()
     return defs.disabled(value) or text == "true" or text == "yes" or text == "on"
+end
+
+-- Cache per snapshot only. A network status outage is not evidence that
+-- the BSS went away. Never authorize addresses with a configured device.
+local function network_evidence(name)
+    local ok, state = pcall(bus.call, bus, "network.interface." .. name, "status", {})
+    if not ok or state == nil then state = {} end
+    if type(state) ~= "table" or (next(state) and state.up ~= true)
+        or (state.pending ~= nil and state.pending ~= false)
+        or (state.disabled ~= nil and state.disabled ~= false)
+        or (state.available ~= nil and state.available ~= true) then return false end
+
+    local device = state.device
+    if req.op == "snapshot" then
+        local read, configured = pcall(cursor.get, cursor, "network", name, "device")
+        local known, disabled = pcall(cursor.get, cursor, "network", name, "disabled")
+        if not read or not known or iface_disabled(disabled) then return false end
+        -- A previous L3 device may linger across migration to another bridge.
+        -- Resolve contradictions before considering *either* kind of proof.
+        if device ~= nil and configured ~= nil and device ~= configured then return false end
+        if device == nil then device = configured end
+        if device ~= nil and state.l3_device ~= nil and device ~= state.l3_device then return false end
+    end
+    if state.l3_device ~= nil then
+        if type(state.l3_device) ~= "string" or state.l3_device == "" then return false end
+        return {address=state.l3_device}
+    end
+    if req.op ~= "snapshot" or type(device) ~= "string" or not device:match("^[%w_.-]+$") then return false end
+    return {bridge=device}
 end
 
 local function known_non_ap(mode)
@@ -478,7 +517,7 @@ local function snapshot()
     local slots, other_ssids, direct_radios = {}, {}, {}
     local mlo_members = {}
     local hosts
-    local l3_devices = {}
+    local networks = {}
     local owned = selected()
     local stale_mlo = {}
     local mlo_busy = automatic and group_reserved() or false
@@ -562,7 +601,8 @@ local function snapshot()
                     other_ssids[c.ssid] = true
                     if observed then other_ssids[observed] = true end
                 end
-                if owned[section] then
+                local bound = owned[section]
+                if bound then
                     assert(automatic or (c.mldgroup == "0" and not defs.disabled(c.mlo) and not defs.disabled(c.disabled)),
                         "bind an enabled independent test AP with mldgroup 0")
                     assert(not bindings[code], "multiple AP bindings on one band")
@@ -613,17 +653,38 @@ local function snapshot()
                     if (req.op == "snapshot" or req.op == "overview") and req.stations ~= false and not radio.pending and not radio.setup_failed
                         and not radio.retry_setup_failed and vif and vif.config
                         and c.ssid == observed and vif.config.ssid == observed then
-                        if profile_group(dev, iface, radio_profile(), observed) == "1" then
-                            ap.identity_network = fixed_network(c, vif.config)
-                        end
+                        local group = profile_group(dev, iface, radio_profile(), observed)
+                        if group == "1" then ap.identity_network = fixed_network(c, vif.config) end
                         local n = not radio.teardown_failed and fixed_network(c, vif.config, true)
-                        if n then
-                            if l3_devices[n] == nil then
-                                local state = call("network.interface." .. n, "status")
-                                l3_devices[n] = state.up == true and not state.pending and state.l3_device or false
+                        -- A catalogue match cannot prove ownership during a
+                        -- change between local and managed APs of one name.
+                        if req.op == "snapshot" and n and not iface_disabled(c.disabled)
+                            and not iface_disabled(vif.config.disabled) then
+                            local applied = vif.config.mldgroup
+                            if applied == nil and defs.disabled(vif.config.mlo) then applied = 1 end
+                            local grouped = group == "1" and ap.identity_network and eht
+                                and (c.mldgroup == "1" or legacy_group) and tostring(applied) == "1"
+                            if bound and (not automatic or (c.be14_ucg_managed == "1" and n == provision_net)) then
+                                if grouped and controller_mlo(c) and c.be14_ucg_mlo == config.wlan_id then
+                                    ap.inform_binding, ap.inform_mlo = config.wlan_id, c.encryption
+                                elseif group == "0" and not c.be14_ucg_mlo and not legacy_group
+                                    and (not c.mldgroup or c.mldgroup == "0")
+                                    and (applied == nil or tostring(applied) == "0") then
+                                    ap.inform_binding = config.wlan_id
+                                end
+                            elseif not bound and not c.be14_ucg_managed and not c.be14_ucg_mlo
+                                and not c.be14_ucg_scheduled and not previous_networks[section] then
+                                ap.inform_binding = "local"
+                                if grouped then ap.inform_mlo = c.encryption end
                             end
-                            if type(l3_devices[n]) == "string" then
-                                ap.address_network, ap.address_device = n, l3_devices[n]
+                        end
+                        if n then
+                            if networks[n] == nil then networks[n] = network_evidence(n) end
+                            local evidence = networks[n]
+                            if evidence and evidence.address then
+                                ap.address_network, ap.address_device = n, evidence.address
+                            elseif evidence and ap.inform_mlo and ap.identity_network == n then
+                                ap.bridge_device = evidence.bridge
                             end
                         end
                     end

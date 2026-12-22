@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=autocore
 PKG_FLAGS:=nonshared
-PKG_RELEASE:=45
+PKG_RELEASE:=47
 
 PKG_CONFIG_DEPENDS:= \
 	CONFIG_TARGET_bcm27xx \
@@ -23,7 +23,6 @@ define Package/autocore
   DEPENDS:=@(aarch64||arm||i386||i686||x86_64) \
     +TARGET_bcm27xx:bcm27xx-utils \
     +TARGET_bcm53xx:nvram \
-    +TARGET_mediatek:mhz \
     +TARGET_mediatek:coreutils-timeout \
     +TARGET_mediatek:wireless-tools \
     +TARGET_x86:ethtool \

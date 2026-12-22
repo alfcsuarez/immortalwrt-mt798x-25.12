@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_hwifi
-PKG_RELEASE:=15
+PKG_RELEASE:=18
 WIFI_DRIVER_NAME:=mt_hwifi
 P4REV:=
 PKG_VERSION:=24.10.20261104
@@ -58,6 +58,7 @@ PKG_CONFIG_DEPENDS += \
 
 PKG_BUILD_PARALLEL:=1
 
+PKG_CONFIG_DEPENDS += CONFIG_KERNEL_MTK_WDMA_SHADOW
 include $(INCLUDE_DIR)/package.mk
 
 define Download/r4-wifi-bin

@@ -22,7 +22,7 @@ drv_mtwifi_init_device_config() {
 
 drv_mtwifi_init_iface_config() {
 	config_add_string 'ssid:string' macfilter macfile bssid kicklow assocthres 'macaddr:macaddr'
-	config_add_string auth_server auth_secret ownip beacon_ap_name
+	config_add_string auth_server auth_secret ownip beacon_ap_name bawinsize
 	config_add_int auth_port sae_anti_clogging sae_sync
 	config_add_boolean prefer_5ghz mlo wmm hidden isolate ieee80211k bss_transition mac_repeater
 	config_add_int mldgroup
@@ -89,16 +89,18 @@ mtwifi_vif_sta_set_data() {
 	json_add_string "$MTWIFI_CFG_IFNAME_KEY" "$ifname"
 }
 
+# Keep fd 9 in synchronous driver operations even if netifd kills the wrapper.
+# mtwifi_cfg closes it explicitly for daemons and background ubus requests.
 drv_mtwifi_setup() {
 	if ! flock -x 9; then
 		wireless_setup_failed "MTWIFI_LOCK_FAILED"
 		return 1
 	fi
-	mtwifi_setup_locked "$@" 9>&-
+	mtwifi_setup_locked "$@"
 } 9>>"$LOCK_FILE"
 
 mtwifi_setup_locked() {
-	local dev="$1" main_ifname wait_file
+	local dev="$1" main_ifname wait_file result=0
 
 	json_add_string device "$dev"
 	main_ifname="$(l1util get "$dev" main_ifname)"
@@ -110,7 +112,8 @@ mtwifi_setup_locked() {
 				# The add event may have arrived while publishing the waiter.
 				if [ ! -d "/sys/class/net/$main_ifname" ]; then
 					wireless_setup_failed "MTWIFI_WAITING_FOR_NETDEVICE"
-					return 1
+					# Distinguish a pending PCI device from a config error.
+					return 76
 				fi
 			fi
 			rm -f "$wait_file"
@@ -128,7 +131,18 @@ mtwifi_setup_locked() {
 	APCLI_IDX=0
 	for_each_interface sta mtwifi_vif_sta_set_data
 
-	if ! json_dump | /sbin/mtwifi_cfg setup; then
+	local owner_slot
+	json_get_var owner_slot mtwifi_owner_slot
+	json_dump | MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg setup || result=$?
+	# Keep these results distinct all the way to wdev_setup_cb().
+	# 75 untouched, 77 needs primary setup, 78 unsafe to unwind.
+	case "$result" in
+		75|77|78) return "$result" ;;
+	esac
+	# A killed Lua child may have reopened a later slot. The shell
+	# interprets its signal as 128 + signo, not as a waitpid signal.
+	[ "$result" -lt 128 ] || return 78
+	if [ "$result" != 0 ]; then
 		wireless_setup_failed "MTWIFI_CFG_SETUP_FAILED"
 		return 1
 	fi
@@ -142,7 +156,8 @@ mtwifi_setup_locked() {
 	for_each_interface "ap sta" mtwifi_vif_config
 
 	if [ "$MTWIFI_NOTIFY_FAILED" = 1 ] || ! mtwifi_notify _wireless_set_up; then
-		/sbin/mtwifi_cfg down "$dev"
+		# A successful Lua setup may already have reopened a later slot.
+		MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg unwind "$dev" || return 78
 		wireless_setup_failed "MTWIFI_NETIFD_NOTIFY_FAILED"
 		return 1
 	fi
@@ -150,7 +165,7 @@ mtwifi_setup_locked() {
 
 drv_mtwifi_teardown() {
 	flock -x 9 || return 1
-	mtwifi_teardown_locked "$@" 9>&-
+	mtwifi_teardown_locked "$@"
 } 9>>"$LOCK_FILE"
 
 mtwifi_teardown_locked() {
@@ -158,8 +173,15 @@ mtwifi_teardown_locked() {
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
-	local result=0
-	/sbin/mtwifi_cfg down "$dev" || result=1
+	local result=0 unwind retired owner_slot op=down
+	json_get_var unwind mtwifi_unwind
+	json_get_var retired mtwifi_removed_slot
+	[ "$unwind" = 1 ] && op=unwind
+	json_get_var owner_slot mtwifi_owner_slot
+	MTWIFI_REMOVED_SLOT="$retired" MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg "$op" "$dev" || result=$?
+	# A stale removal did not touch the radio. A new checked job owns it.
+	[ "$result" != 79 ] || return 79
+	[ "$result" = 0 ] || result=1
 	# A disabled primary radio can still change the chip's WHNAT setting.
 	/sbin/mtwifi_cfg whnat || logger -t netifd-mtwifi "WHNAT update failed"
 

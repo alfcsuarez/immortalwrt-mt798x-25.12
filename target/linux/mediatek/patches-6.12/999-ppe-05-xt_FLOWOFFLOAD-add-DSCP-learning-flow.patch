@@ -477,7 +477,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  		ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
 --- /dev/null
 +++ b/include/net/netfilter/nf_conntrack_qos.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,62 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Copyright (C) 2025 MediaTek Inc.
@@ -519,8 +519,6 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 +	qos = nf_ct_ext_add(ct, NF_CT_EXT_QOS, gfp);
 +	if (!qos)
 +		pr_debug("failed to add qos extension area");
-+
-+	memset(qos, 0, sizeof(struct nf_conn_qos));
 +
 +	return qos;
 +#else
