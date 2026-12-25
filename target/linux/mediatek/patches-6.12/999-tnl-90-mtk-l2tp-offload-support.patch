@@ -8,7 +8,7 @@
  #include <net/ip.h>
  #include <net/udp.h>
  #include <net/inet_common.h>
-@@ -127,10 +128,15 @@ static int pppol2tp_xmit(struct ppp_chan
+@@ -127,10 +128,15 @@
  static int pppol2tp_fill_forward_path(struct net_device_path_ctx *ctx,
  				      struct net_device_path *path,
  				      const struct ppp_channel *chan);
@@ -24,10 +24,11 @@
  };
  
  static const struct proto_ops pppol2tp_ops;
-@@ -318,6 +324,29 @@ error:
+@@ -317,6 +323,29 @@
+ error:
  	return error;
  }
- 
++
 +#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
 +static int l2tp_ppp_flow_offload_check(struct ppp_channel *chan,
 +				       struct flow_offload_hw_path *path)
@@ -50,15 +51,14 @@
 +	return 0;
 +}
 +#endif /* IS_ENABLED(CONFIG_NF_FLOW_TABLE) */
-+
+ 
  /* Transmit function called by generic PPP driver.  Sends PPP frame
   * over PPPoL2TP socket.
-  *
 --- a/net/l2tp/l2tp_core.c
 +++ b/net/l2tp/l2tp_core.c
-@@ -1231,6 +1231,10 @@ static int l2tp_xmit_core(struct l2tp_se
- 	struct inet_sock *inet;
- 	struct udphdr *uh;
+@@ -1244,6 +1244,10 @@
+ 	if (tunnel->version == L2TP_HDR_VER_2 && !send_seq)
+ 		hdr_len -= 4;
  
 +#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
 +	skb_reset_inner_headers(skb);

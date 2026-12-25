@@ -1,0 +1,35 @@
+net: phylink: log only the PCS result before merging PHY state
+
+Port the log-only portion of MediaTek 73cec6695fab17032a668a0b12fe536d83dfcaa2.
+A copper link down with a healthy system interface is not a PCS fault.
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -1708,6 +1708,11 @@
+ 				phylink_mac_pcs_get_state(pl, &link_state);
+ 		}
+ 
++		if (!link_state.link)
++			phylink_printk(KERN_DEBUG, pl,
++				       "resolve link status: system iface=%d\n",
++				       link_state.link);
++
+ 		/* If we have a phy, the "up" state is the union of both the
+ 		 * PHY and the MAC
+ 		 */
+@@ -1735,15 +1740,6 @@
+ 				link_state.speed = pl->phy_state.speed;
+ 				link_state.duplex = pl->phy_state.duplex;
+ 			}
+-
+-			if (pl->phydev && !(link_state.link & pl->phy_state.link))
+-				phylink_printk(KERN_DEBUG, pl,
+-					       "resolve link status: system iface=%d, line iface=%d\n",
+-					       link_state.link, pl->phy_state.link);
+-			else if (!link_state.link)
+-				phylink_printk(KERN_DEBUG, pl,
+-					       "resolve link status: system iface=%d\n",
+-					       link_state.link);
+ 
+ 			/* If we have a PHY, we need to update with the PHY
+ 			 * flow control bits.

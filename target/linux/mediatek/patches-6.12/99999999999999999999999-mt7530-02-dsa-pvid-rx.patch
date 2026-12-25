@@ -1,0 +1,23 @@
+Subject: [PATCH] net: dsa: respect skb ownership after VLAN untagging
+
+Backport only the untag-helper ownership hunk from upstream
+d4be5f6f9094c7c7e96b2fef6d030e23ce9211f3. skb_vlan_untag() consumes
+its input on error. Do not free it again when the VLAN helper returns
+NULL. The other DSA tagger callbacks retain their 6.12 conventions.
+
+--- a/net/dsa/tag.c
++++ b/net/dsa/tag.c
+@@ -107,11 +107,10 @@
+ 
+ 	if (unlikely(cpu_dp->ds->untag_bridge_pvid ||
+ 		     cpu_dp->ds->untag_vlan_aware_bridge_pvid)) {
++		/* dsa_software_vlan_untag() drops skb on failure. */
+ 		nskb = dsa_software_vlan_untag(skb);
+-		if (!nskb) {
+-			kfree_skb(skb);
++		if (!nskb)
+ 			return 0;
+-		}
+ 		skb = nskb;
+ 	}
+ 

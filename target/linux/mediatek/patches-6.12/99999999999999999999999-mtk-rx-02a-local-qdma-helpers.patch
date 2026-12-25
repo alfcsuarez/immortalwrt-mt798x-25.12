@@ -1,0 +1,26 @@
+Subject: [PATCH] net: mediatek: make private HQoS reset helpers static
+
+Both calls live in this translation unit. Neither helper has a public
+declaration or an exported symbol. Keep the 6.12 Werror build clean.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -5836,7 +5836,7 @@
+ 	__raw_writel(val, eth->esw_base + MT753X_PMCR_P(6));
+ }
+ 
+-void mtk_save_qdma_cfg(struct mtk_eth *eth)
++static void mtk_save_qdma_cfg(struct mtk_eth *eth)
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	struct mtk_qdma_params *params = &eth->qdma_params;
+@@ -5864,7 +5864,7 @@
+ 	spin_unlock_bh(&eth->page_lock);
+ }
+ 
+-void mtk_restore_qdma_cfg(struct mtk_eth *eth)
++static void mtk_restore_qdma_cfg(struct mtk_eth *eth)
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	struct mtk_qdma_params *params = &eth->qdma_params;

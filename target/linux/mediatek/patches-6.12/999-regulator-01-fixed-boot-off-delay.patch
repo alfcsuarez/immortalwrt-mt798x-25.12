@@ -17,15 +17,15 @@ reload or shutdown. Existing supplies without the property retain their timing.
  #include <linux/err.h>
  #include <linux/mutex.h>
  #include <linux/module.h>
-@@ -179,6 +180,7 @@
+@@ -228,6 +229,7 @@
  	const struct fixed_dev_type *drvtype = of_device_get_match_data(dev);
  	struct regulator_config cfg = { };
  	enum gpiod_flags gflags;
 +	u32 boot_off_delay = 0;
  	int ret;
  
- 	drvdata = devm_kzalloc(&pdev->dev, sizeof(struct fixed_voltage_data),
-@@ -197,6 +199,19 @@
+ 	if (!pdev->dev.of_node && strcmp(pdev->name, "reg-fixed-voltage"))
+@@ -249,6 +251,19 @@
  
  	if (!config)
  		return -ENOMEM;
@@ -45,7 +45,7 @@ reload or shutdown. Existing supplies without the property retain their timing.
  
  	drvdata->desc.name = devm_kstrdup(&pdev->dev,
  					  config->supply_name,
-@@ -264,7 +279,9 @@
+@@ -316,7 +331,9 @@
  	 *
  	 * FIXME: find a better way to deal with this.
  	 */
@@ -56,10 +56,11 @@ reload or shutdown. Existing supplies without the property retain their timing.
  
  	/*
  	 * Do not use devm* here: the regulator core takes over the
-@@ -275,6 +292,14 @@
+@@ -326,6 +343,14 @@
+ 	if (IS_ERR(cfg.ena_gpiod))
  		return dev_err_probe(&pdev->dev, PTR_ERR(cfg.ena_gpiod),
  				     "can't get GPIO\n");
- 
++
 +	if (boot_off_delay) {
 +		if (!cfg.ena_gpiod)
 +			return dev_err_probe(dev, -EINVAL,
@@ -67,10 +68,9 @@ reload or shutdown. Existing supplies without the property retain their timing.
 +		/* Measure the full discharge time from driving the GPIO inactive. */
 +		msleep(DIV_ROUND_UP(boot_off_delay, 1000));
 +	}
-+
+ 
  	cfg.dev = &pdev->dev;
  	cfg.init_data = config->init_data;
- 	cfg.driver_data = drvdata;
 --- a/Documentation/devicetree/bindings/regulator/fixed-regulator.yaml
 +++ b/Documentation/devicetree/bindings/regulator/fixed-regulator.yaml
 @@ -39,6 +39,15 @@
@@ -88,8 +88,8 @@ reload or shutdown. Existing supplies without the property retain their timing.
 +        - required: [gpios]
  
  properties:
-   compatible:
-@@ -84,6 +93,18 @@
+   $nodename:
+@@ -91,6 +100,18 @@
  
    off-on-delay-us:
      description: off delay time in microseconds
