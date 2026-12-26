@@ -793,7 +793,7 @@ function __exec_iwpriv_cmd(ifname, key, val)
     os.execute(cmd)
 end
 
-function mtwifi_cfg_iwpriv_hook(cfg)
+function mtwifi_cfg_iwpriv_hook(cfg, apcli_wmode)
     local ap_hook = function(v)
         if (not v.config.disabled) and v.mtwifi_ifname then
             local vif = v.mtwifi_ifname
@@ -804,6 +804,9 @@ function mtwifi_cfg_iwpriv_hook(cfg)
     end
 
     local apcli_hook = function(v)
+        if apcli_wmode then
+            __exec_iwpriv_cmd(v.mtwifi_ifname, "WirelessMode", apcli_wmode)
+        end
         __apcli_auto_connect(v.mtwifi_ifname)
     end
 
@@ -897,6 +900,13 @@ local function mld_eht_mode(value)
     return type(value) == "string" and modes[value] == true
 end
 
+local function iface_eht_capable(htmode, iface)
+    if not mld_eht_mode(htmode) then return false end
+    local phymode = iface and iface.phymode
+    return phymode == nil or phymode == "" or
+        (type(phymode) == "string" and phymode:upper() == "EHT")
+end
+
 local function mld_writer_signature(iface)
     local security = defs.security(iface)
     if not security then return nil end
@@ -965,7 +975,7 @@ local function validate_mld_groups(cfg)
                 return false
             end
 
-            local active = not radio_disabled and not mld_disabled(iface.disabled) and mld_eht_mode(htmode)
+            local active = not radio_disabled and not mld_disabled(iface.disabled) and iface_eht_capable(htmode, iface)
             if active and group and group > 0 then
                 affected[group] = true
                 local network = iface.network
@@ -999,7 +1009,7 @@ local function validate_mld_groups(cfg)
         local other_htmode = cursor:get("wireless", device, "htmode")
         if mld_eht_mode(other_htmode) then
             for slot, iface in ipairs(aps) do
-                if not mld_disabled(iface.disabled) then
+                if not mld_disabled(iface.disabled) and iface_eht_capable(other_htmode, iface) then
                     local group, valid = mld_group_with_profile(iface, profile, slot)
                     if valid and group and affected[group] then
                         add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface), iface.network)
@@ -1117,7 +1127,7 @@ local function validate_vifs(cfg, dev)
                 config[field] = nil
             end
         end
-        local maclist, bawinsize = "", nil
+        local maclist, bawinsize, phymode = "", nil, nil
         if mode == "ap" and not disabled then
             for field in pairs(defs.iwpriv_ap_cfgs) do
                 local value = config[field]
@@ -1131,6 +1141,11 @@ local function validate_vifs(cfg, dev)
                     config[field] = nil
                 end
             end
+            local parsed_mode, ok_mode = bandwidth.parse_phymode(cfg.config.band, config.phymode)
+            if not ok_mode then
+                return nil, "INVALID_PHY_MODE"
+            end
+            phymode = parsed_mode
             local raw_bawin = config.bawinsize
             if raw_bawin ~= nil and raw_bawin ~= "" then
                 if type(raw_bawin) ~= "number" and
@@ -1146,7 +1161,7 @@ local function validate_vifs(cfg, dev)
             if not maclist then return nil, "INVALID_ACL" end
         end
         if err and not disabled then return nil, err end
-        settings[v] = { security = err and defs.security({}) or security, ssid = ssid, maclist = maclist, bawinsize = bawinsize }
+        settings[v] = { security = err and defs.security({}) or security, ssid = ssid, maclist = maclist, bawinsize = bawinsize, phymode = phymode }
     end
     return settings
 end
@@ -1440,10 +1455,15 @@ function mtwifi_cfg_setup(argv)
         previous_pwe[#previous_pwe + 1] = token
     end
     local apidx = 1
+    local first_ap_wmode = nil
     for _, v in ipairs(ordered_vifs(cfg)) do
         if v.config.mode == "ap" then
             local settings = vifs[v]
             local security = settings.security
+            local bss_wmode, bss_family = bandwidth.resolve_bss_mode(cfg.config, WirelessMode, settings.phymode)
+            if apidx == 1 then
+                first_ap_wmode = bss_wmode
+            end
             if security.server and not defs.disabled(v.config.disabled) then
                 local bridge = v.bridge or v.mtwifi_ifname
                 if not bridge or #bridge > 15 or not bridge:match("^[%w_.-]+$") then return false end
@@ -1469,7 +1489,9 @@ function mtwifi_cfg_setup(argv)
                 set_dat(dats, apidx, "EHT_ApRestrictedTwt", cfg.config.eht_restricted_twt)
             end
             local group = mld_group(v.config)
-            if group and standalone and standalone[group] then
+            if bss_family ~= "EHT" then
+                group = 0
+            elseif group and standalone and standalone[group] then
                 group = 0
             end
             if group ~= nil then
@@ -1506,19 +1528,22 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "RTSThreshold", v.config.rts)
             set_dat(dats, apidx, "FragThreshold",v.config.frag)
             set_dat(dats, apidx, "DtimPeriod",v.config.dtim_period)
-            set_dat(dats, apidx, "WirelessMode", WirelessMode)
+            set_dat(dats, apidx, "WirelessMode", bss_wmode)
             set_dat(dats, apidx, "WNMEnable", v.config.bss_transition)
 
-            local max_bawin = is_be_mode(cfg) and 1024 or (is_ax_mode(cfg) and 256 or 64)
+            local bss_eht = bss_family == "EHT"
+            local bss_ax = bss_family == "HE"
+            local max_bawin = bss_eht and 1024 or (bss_ax and 256 or 64)
             if is_be_mode(cfg) or is_ax_mode(cfg) then
                 local eht = is_be_mode(cfg)
                 local pp = eht and not be14
                 local mimo = pp and "PpMuMimo" or "MuMimo"
                 local ofdma = pp and "PpOfdma" or "MuOfdma"
-                set_dat(dats, apidx, mimo .. "DlEnable", v.config.mumimo_dl or 0)
-                set_dat(dats, apidx, mimo .. "UlEnable", v.config.mumimo_ul or 0)
-                set_dat(dats, apidx, ofdma .. "DlEnable", v.config.ofdma_dl)
-                set_dat(dats, apidx, ofdma .. "UlEnable", v.config.ofdma_ul)
+                local mu_capable = bss_eht or bss_ax
+                set_dat(dats, apidx, mimo .. "DlEnable", mu_capable and (v.config.mumimo_dl or 0) or 0)
+                set_dat(dats, apidx, mimo .. "UlEnable", mu_capable and (v.config.mumimo_ul or 0) or 0)
+                set_dat(dats, apidx, ofdma .. "DlEnable", mu_capable and v.config.ofdma_dl or 0)
+                set_dat(dats, apidx, ofdma .. "UlEnable", mu_capable and v.config.ofdma_ul or 0)
             end
             set_dat(dats, apidx, "HT_BAWinSize",
                 settings.bawinsize and math.min(settings.bawinsize, max_bawin) or max_bawin)
@@ -1728,7 +1753,7 @@ function mtwifi_cfg_setup(argv)
             return recover(true)
         end
     end
-    mtwifi_cfg_iwpriv_hook(cfg)
+    mtwifi_cfg_iwpriv_hook(cfg, first_ap_wmode and first_ap_wmode ~= WirelessMode and WirelessMode or nil)
     if whnat and not whnat_apply(whnat, whnat_enabled) then
         local _, reason = recover(true)
         local before = load_profile(whnat.path)

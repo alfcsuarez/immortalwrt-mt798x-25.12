@@ -65,6 +65,11 @@ local function eht_mode(htmode)
 	return modes[htmode] == true
 end
 
+local function eht_phymode(iface)
+	local mode = scalar(iface and iface.phymode)
+	return not mode or mode == "" or mode:upper() == "EHT"
+end
+
 local function device_info(c, section)
 	local device = c:get("wireless", section, "device")
 	if not device or c:get("wireless", device, "type") ~= "mtwifi" then return nil end
@@ -147,6 +152,7 @@ local function interface_identity(c, section)
 	if not device or not network then return nil end
 	return { section_type = iface[".type"], mode = scalar(iface.mode) or "", device = iface.device,
 		device_type = scalar(device.type) or "", htmode = scalar(device.htmode) or "",
+		phymode = (scalar(iface.phymode) or ""):upper(),
 		band = scalar(device.band) or "", network = network,
 		gateway_peer = gateway_peer(c, section, iface) }
 end
@@ -155,7 +161,7 @@ local function same_identity(c, member)
 	local expected = member and member.identity
 	local actual = member and interface_identity(c, member.section)
 	if type(expected) ~= "table" or not actual then return false end
-	for _, key in ipairs({ "section_type", "mode", "device", "device_type", "htmode", "band" }) do
+	for _, key in ipairs({ "section_type", "mode", "device", "device_type", "htmode", "phymode", "band" }) do
 		if actual[key] ~= expected[key] then return false end
 	end
 	if actual.network ~= expected.network then
@@ -537,7 +543,7 @@ local function selected_aps(c, selected, allow_owned, state)
 		common_network = identity.network
 		local device, htmode = identity.device, identity.htmode
 		if disabled(c:get("wireless", device, "disabled")) then return nil, "unsupported_member" end
-		if not eht_mode(htmode) then return nil, "unsupported_member" end
+		if not eht_mode(htmode) or not eht_phymode(iface) then return nil, "unsupported_member" end
 		if devices[device] then return nil, "duplicate_radio" end
 		devices[device] = true
 		local group, valid = group_value(iface.mldgroup, iface.mlo)
@@ -608,7 +614,7 @@ local function build_status()
 			band = band_name(c, device, htmode), ssid = scalar(iface.ssid) or "",
 			grouped = not valid or (group or 0) > 0,
 			managed = rec ~= nil,
-			eligible = supported and not reserved(iface) and not disabled(iface.wds) and not disabled(iface.mwds),
+			eligible = supported and eht_phymode(iface) and not reserved(iface) and not disabled(iface.wds) and not disabled(iface.mwds),
 			legacy = legacy,
 			disabled = disabled(iface.disabled) or disabled(c:get("wireless", device, "disabled"))
 		}

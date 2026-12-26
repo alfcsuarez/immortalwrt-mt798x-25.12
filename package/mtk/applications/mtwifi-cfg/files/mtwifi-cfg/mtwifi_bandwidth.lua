@@ -6,6 +6,36 @@ local wireless_modes = {
     ["6g"] = { HE = 18, EHT = 24 }
 }
 
+local family_rank = { NOHT = 1, HT = 2, VHT = 3, HE = 4, EHT = 5 }
+
+function M.radio_family(htmode)
+    if htmode == "NOHT" then return "NOHT" end
+    local family = type(htmode) == "string" and htmode:match("^(%u+)%d+") or nil
+    return family and family_rank[family] and family or nil
+end
+
+function M.parse_phymode(band, value)
+    if value == nil or value == "" then return nil, true end
+    if type(value) ~= "string" or not value:match("^%a+$") then return nil, false end
+    local family = value:upper()
+    local modes = wireless_modes[band]
+    if not modes or modes[family] == nil then return nil, false end
+    return family, true
+end
+
+function M.resolve_bss_mode(config, radio_wmode, bss_family)
+    local r_family = M.radio_family(config and config.htmode)
+    if not bss_family or not r_family or family_rank[bss_family] >= family_rank[r_family] then
+        return radio_wmode, r_family
+    end
+    local modes = wireless_modes[config.band]
+    local wmode = modes and modes[bss_family] or radio_wmode
+    if bss_family == "NOHT" and config.band == "2g" and config.hwmode == "11b" then
+        wmode = 1
+    end
+    return wmode, bss_family
+end
+
 local function channels(step, ...)
     local result = {}
     local ranges = { ... }

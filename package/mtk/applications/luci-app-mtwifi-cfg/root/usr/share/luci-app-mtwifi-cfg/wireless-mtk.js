@@ -559,8 +559,9 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 		return;
 
 	mlo_install_inline_styles();
+	var phymode = uci.get('wireless', section_id, 'phymode') || '';
 	var state = { status: null, group: null, operation: null, payload: null, preview: null, checkbox: null, rows: {}, editing: false, editor: null,
-		can_create: radioNet.getMode() == 'ap' && uci.get('wireless', section_id, 'wds') != '1' && /^EHT/.test(htmode) };
+		can_create: radioNet.getMode() == 'ap' && uci.get('wireless', section_id, 'wds') != '1' && /^EHT/.test(htmode) && (!phymode || /^EHT$/i.test(phymode)) };
 	var option = section.taboption('general', form.Flag, '_mlo_enabled', _('Enable MLO'), _('MLO is off by default. Choose radios to create a group; security and passwords are not changed.'));
 	option.optional = false;
 	option.rmempty = false;
@@ -3002,6 +3003,22 @@ return view.extend({
 					o = ss.taboption('advanced', form.Flag, 'autoba', _('Auto Block ACK'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
+
+					var band = uci.get('wireless', radioNet.getWifiDeviceName(), 'band') || '';
+					o = ss.taboption('advanced', form.ListValue, 'phymode', _('Maximum PHY Mode'),
+						_('Cap this AP to an older Wi-Fi generation without lowering the radio mode or sibling MLO APs.'));
+					o.depends('mode', 'ap');
+					o.optional = true;
+					o.rmempty = true;
+					o.value('', _('Auto (Follow Radio)'));
+					o.value('EHT', _('Wi-Fi 7 (EHT)'));
+					o.value('HE', _('Wi-Fi 6 (HE)'));
+					if (band == '5g')
+						o.value('VHT', _('Wi-Fi 5 (VHT)'));
+					if (band != '6g') {
+						o.value('HT', _('Wi-Fi 4 (HT)'));
+						o.value('NOHT', _('Legacy (802.11a/b/g)'));
+					}
 
 					o = ss.taboption('advanced', form.Value, 'bawinsize', _('Block ACK Window Size'),
 						_('Maximum Block ACK window size (1-1024, capped by the radio mode). Leave empty to use the mode default.'));

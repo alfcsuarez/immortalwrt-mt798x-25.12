@@ -579,3 +579,27 @@ msgstr "块确认窗口大小"
 
 msgid "Maximum Block ACK window size (1-1024, capped by the radio mode). Leave empty to use the mode default."
 msgstr "最大块确认（BA）窗口大小（1-1024，受当前无线模式上限限制）。留空则使用当前模式的默认值。"
+
+msgid "Maximum PHY Mode"
+msgstr "最大 PHY 模式"
+
+msgid "Cap this AP to an older Wi-Fi generation without lowering the radio mode or sibling MLO APs."
+msgstr "将此 AP 限制为更早的 Wi-Fi 代际，而不降低射频模式或同射频其他 MLO AP 的模式。"
+
+msgid "Auto (Follow Radio)"
+msgstr "自动（跟随射频）"
+
+msgid "Wi-Fi 7 (EHT)"
+msgstr "Wi-Fi 7（EHT）"
+
+msgid "Wi-Fi 6 (HE)"
+msgstr "Wi-Fi 6（HE）"
+
+msgid "Wi-Fi 5 (VHT)"
+msgstr "Wi-Fi 5（VHT）"
+
+msgid "Wi-Fi 4 (HT)"
+msgstr "Wi-Fi 4（HT）"
+
+msgid "Legacy (802.11a/b/g)"
+msgstr "传统模式（802.11a/b/g）"
