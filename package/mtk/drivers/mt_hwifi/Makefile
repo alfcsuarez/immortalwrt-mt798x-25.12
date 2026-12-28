@@ -7,14 +7,10 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_hwifi
-PKG_RELEASE:=19
+PKG_RELEASE:=20
 WIFI_DRIVER_NAME:=mt_hwifi
 P4REV:=
-PKG_VERSION:=24.10.20261104
-PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-25.12/main/dl
-PKG_SOURCE:=mtk-r4-wifi-f5bd1d7389c8-src.tar.xz
-PKG_HASH:=3afc9471cd5acd18c5dbf232c3842ae18ad197dba70fa8c9ba27f3f6779e6bb5
-PKG_BIN_SOURCE:=mtk-r4-wifi-f5bd1d7389c8-bin.tar.xz
+include $(CURDIR)/../mt-wifi7-source.mk
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(WIFI_DRIVER_NAME)
 PKG_EXTMOD_SUBDIRS:=wlan_hwifi
 BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
@@ -61,11 +57,6 @@ PKG_BUILD_PARALLEL:=1
 PKG_CONFIG_DEPENDS += CONFIG_KERNEL_MTK_WDMA_SHADOW
 include $(INCLUDE_DIR)/package.mk
 
-define Download/r4-wifi-bin
-  FILE:=$(PKG_BIN_SOURCE)
-  URL:=$(PKG_SOURCE_URL)
-  HASH:=2b6aadce7441cb396f2abc25a803538d924b205ae45ff69b95b89db9861c3533
-endef
 $(eval $(call Download,r4-wifi-bin))
 
 define Build/Prepare
@@ -562,6 +553,10 @@ ifeq ($(CONFIG_MTK_WIFI7_SKU_TYPE),"BE14000")
 	$(INSTALL_BIN) ./files/$$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)/WIFI_RAM_CODE_MT7990_1_1.bin $(1)/lib/firmware/WIFI_RAM_CODE_MT7990_1_1.bin
 	$(INSTALL_BIN) ./files/$$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)/WIFI_MT7990_PATCH_MCU_1_1_hdr.bin $(1)/lib/firmware/WIFI_MT7990_PATCH_MCU_1_1_hdr.bin
 	$(INSTALL_BIN) ./files/$$(CONFIG_MTK_HWIFI_FW_PATH_BE14000)/WIFI_RAM_CODE_MT7990_1_1_TESTMODE.bin $(1)/lib/firmware/WIFI_RAM_CODE_MT7990_1_1_TESTMODE.bin
+ifeq ($(CONFIG_MTK_HWIFI_FW_BE14000_20261209),y)
+	$(INSTALL_DIR) $(1)/usr/share/licenses/mt_hwifi
+	$(INSTALL_DATA) ./files/BE14000-20261209/LICENSE $(1)/usr/share/licenses/mt_hwifi/BE14000-20261209
+endif
 endif
 endif
 ifneq ($(CONFIG_MTK_HWIFI_FW_PATH_BE19000),)

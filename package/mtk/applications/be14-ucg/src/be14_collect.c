@@ -243,23 +243,84 @@ static unsigned detail_mask(const uint8_t p[2])
 	return p[0] | ((unsigned)p[1] << 8);
 }
 
+/* BWP1: diagnostics, never a regulatory decision or a transmit command.
+ * Collapse each pair of driver-adjusted half-dB limits to the lower
+ * equivalent at 20 MHz. Reject the whole table on inconsistent entries. */
+int be14_policy(int fd, const char *name, const uint8_t *ap, uint8_t *buf, size_t size)
+{
+	if (!buf || size < UINT16_MAX || !ap || !valid_mac(ap) ||
+	    !advertised(PARAM "policy_abi"))
+		return -1;
+	bool extended = advertised(PARAM "eml_diag_abi");
+	int length = extended ? 140 : 114;
+	memset(buf, 0, length);
+	if (get(fd, name, TABLE, extended ? 0x4d3f : 0x4d3e, buf, length) != length ||
+	    memcmp(buf, extended ? "BWP2" : "BWP1", 4) || memcmp(buf + 4, ap, 6) ||
+	    !buf[10] || buf[10] > 233 || buf[11] > 2 || buf[12] > 1 ||
+	    buf[13] > buf[12] || buf[14] > 2 || buf[15] > 3)
+		return -1;
+	if (buf[12] && buf[10] != 2 && (buf[10] - 1) % 4)
+		return -1;
+	if (extended) {
+		for (int pos = 114; pos < 130; pos += 8)
+			if (nonzero(buf + pos, 8))
+				for (int j = pos; j < pos + 8; j++)
+					if (buf[j] < '0' || buf[j] > '9')
+						return -1;
+		/* No positive execution capability in this wire version. */
+		if (buf[130] > 2 || (buf[130] && !buf[13]) || buf[131] || !nonzero(buf + 132, 8))
+			return -1;
+	}
+	if (!buf[13] && nonzero(buf + 14, 100))
+		return -1;
+	if (buf[15] != 3 || buf[16] || buf[17])
+		return nonzero(buf + 22, 92) ? -1 : 0;
+	if (!buf[14] || !nonzero(buf + 18, 4))
+		return -2;
+	int count = 0;
+	for (int i = 0; i < 46; i++) {
+		int psd = (int8_t)buf[22 + 2*i], eirp = (int8_t)buf[23 + 2*i];
+		if ((psd == 127 && eirp == 127) || (psd == 126 && eirp == 126))
+			continue;
+		/* The vendor also uses zero for missing values. Do not infer
+		 * a usable limit from an ambiguous zero-initialized pair. */
+		if (!psd && !eirp)
+			continue;
+		if (!psd || !eirp || psd > 72 || eirp > 72 || psd == -128 || eirp == -128)
+			return -2;
+		buf[22 + 2*count] = i;
+		buf[23 + 2*count] = (uint8_t)(psd + 26 < eirp ? psd + 26 : eirp);
+		count++;
+	}
+	return count ? count : -2;
+}
+
 int be14_link_details(int fd, const char *name, const uint8_t *ap, void *work, size_t size)
 {
 	struct header *h = work;
 	const struct link_detail *rows = (const struct link_detail *)(h + 1);
-	const int cap = sizeof(*h) + MAX_PEERS * sizeof(*rows);
-	if (size < UINT16_MAX || !valid_mac(ap) || !advertised(PARAM "link_details_abi"))
+	if (!work || size < UINT16_MAX || !ap || !valid_mac(ap) || !advertised(PARAM "link_details_abi"))
 		return -1;
+	bool extended = advertised(PARAM "eml_diag_abi");
+	const int stride = sizeof(*rows) + (extended ? 3 : 0);
+	const int cap = sizeof(*h) + MAX_PEERS * stride;
 	memset(work, 0, cap);
-	int n = get(fd, name, TABLE, 0x4d3d, work, cap);
-	if (n < (int)sizeof(*h) || memcmp(h->magic, "BML9", 4) || !nonzero(h->cookie, 8))
+	int n = get(fd, name, TABLE, extended ? 0x4d40 : 0x4d3d, work, cap);
+	if (n < (int)sizeof(*h) || memcmp(h->magic, extended ? "BMLA" : "BML9", 4) ||
+	    !nonzero(h->cookie, 8))
 		return -1;
 	n -= sizeof(*h);
-	if (n % sizeof(*rows))
+	if (n % stride)
 		return -1;
-	n /= sizeof(*rows);
+	n /= stride;
 	for (int i = 0; i < n; i++) {
-		const struct link_detail *r = &rows[i];
+		const uint8_t *raw = (const uint8_t *)rows + i * stride;
+		const struct link_detail *r = (const struct link_detail *)raw;
+		if (extended && (raw[47] > 7 || raw[49] ||
+		    (raw[48] != 255 && raw[48] > 7) ||
+		    (r->id.role != 2 && nonzero(raw + 47, 3)) ||
+		    (r->id.role == 2 && !(r->caps & 2) && raw[48] != 255)))
+			return -1;
 		struct peer peer = {.id = r->id};
 		if (memcmp(ap, r->ap, 6) || !valid_peer(&peer, ap, 2))
 			return -1;

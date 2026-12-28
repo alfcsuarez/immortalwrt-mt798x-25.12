@@ -212,3 +212,33 @@ UCG 可按 SSID 下发 BSS 转换（802.11v）、UAPSD、DTIM、组密钥更新�
 - 6 GHz 页面只展示已配置的静态边缘打孔位图。实际可用带宽需查无线链路和终端数据。
 
 验收时分别记录单链路和多链路下的 IPv4、IPv6 双向吞吐、重传率、CPU、PPE 绑定和 WHNAT 计数。测试单链路退出、CAC 成功与失败、协商拒绝与超时、恢复配置后重新关联。确认其余频段继续转发，核对每个协议 ID 与同一终端的实际链路地址。
+
+### 无线策略只读诊断
+
+使用 `be14-ucg-status --radio-policy rax0` 读取指定 AP，接口名按实际部署填写。
+`--watch-radio-policy rax0` 在前台每 10 秒读取一次，仅在状态变化时输出一行 JSON，Ctrl+C 停止。
+默认不启动监控，不写配置，不参与 Inform 轮询。旧驱动、接口不匹配或读取失败返回 unavailable。
+
+- eml_config 是 AP 的配置回读。终端能力另见 BML9。当前驱动没有可验证的 EMLMR 运行确认，emlmr_operational 保持 null。
+- he_power_mode 按驱动构造 HE 操作字段的分支推导，不能证明 AP 正在发射。afc_state 区分未编译、空闲、停用、等待和运行。
+- limits_20mhz 只列出驱动响应表中可解析的 20 MHz 中心频率与调整后功率上限，取 EIRP 与 PSD 加 13 dB 的较小值。空表、异常值和不完整的功率对不能当作许可。未推算宽信道授权。
+- expiry_raw 原样保留驱动数值。缺少可信授权服务及时间基准，无法确认有效期。grant_verified 和 auto_sp 固定为 false。当前 WEXT 固件不使用此快照改变发射功率。
+
+可选用法 `be14-ucg-status --watch-radio-policy rax0 request.json response.json`。仅在前台离线比对单条 AFC 1.4 请求及应答，无需上传文件。使用应答中的 UTC 到期时间和本机时钟，提前 5 分钟提示，过期后不再输出离线频率。仅与驱动核对 20 MHz。另列响应明确给出的 40/80/160/320 MHz 中心频率与上限。提供频率区间时必须完整覆盖，多个上限取较小值。只读文件不验证设备位置、服务端身份或硬件能力，不能替代 AFC 服务。请求可能包含位置及设备标识，请限制文件权限。
+
+### 固件试用与诊断
+
+- 两条固件线的 BE14000 默认使用 [MediaTek 20261209](https://github.com/mediatek/softmac_mt76/commit/00bdb343c495d65b57e287e8fc1bc565aaaa55a7)，以完整的 WM、WA、ROM 补丁和测试固件为一组。如需回退，可使用 20260721 的整套旧镜像。不要混换单个二进制。
+- 新驱动提供 BWP2 和 BMLA，旧采集端仍可请求 BWP1 和 BML9。固件日期只表示 WM 和 WA 的自报值。驱动重载、无线子系统复位或进入停发保护后，不再沿用已有在线查询结果。
+- 仅在编入 `CONFIG_MTK_WIFI7_6G_AFC_SUPPORT` 时使用私有 AFC 保护。未核实固件自主截止能力时拒绝 SP。异常 RUN 进入 HOLD 并按频段请求停发。pending 表示尚未得到成功结果，command_ack 只表示命令成功，不能证明空口已经静默。隔离后不自动恢复 SP。
+- 终端详情按需读取最多 16 个具备 MR 能力的关联项。只读当前硬件页，不切换页。无法稳定核对 MAC 和关联代次时返回 null。位图为 0、非零或未知均不启用 MR。
+
+### AFC 在线查询与 EML 运行限制
+
+默认没有在线查询配置，不启动常驻进程。独立的 `be14-afc` 服务只查询和复核应答，不向射频写功率。不要把服务凭据、设备序列号或位置提交到仓库或打进镜像。只有运营方已核准设备和位置时才配置。
+
+- 使用 root 独占的 0600 普通文件 `/etc/be14-afc.json`。字段包括布尔值 `enabled`、`auto_sp`（缺省 false）、6 GHz AP 的 `interface` 与小写 `bssid`、无查询参数的 HTTPS `endpoint` 和定位失效 Unix 秒数 `location_valid_until`（未来 30 秒至 24 小时）。提供 `token` 或配对的 `cert`、`key` 文件路径，可选 `ca`。证书及密钥路径均限 /etc 下的 root 独占普通文件。
+- `inquiry` 是运营方提供的单条 AFC 1.4 请求对象，含 deviceDescriptor、一个 certificationId、location 的 ellipse 和 elevation，以及 inquiredFrequencyRange 或 inquiredChannels。每次查询生成新 requestId。拒绝重定向。配置或位置更新后重启该服务。
+- 使用 `/etc/init.d/be14-afc restart` 加载配置，`be14-ucg-status --afc` 读取结果，`logread -e be14-afc` 检查事件。系统须已收到校时通知。查询失败按 30 秒至 15 分钟退避，旧结果失效。有效期取回复、定位和 12 小时上限中的最短值，约在 80% 时刷新。进程退出、时钟跳变、配置或 AP 变化均不沿用旧结果。运行文件放在 /var/run，不持久化授权。
+- response_received 仅说明完成在线交换。当前 WEXT 缺少原子功率表提交、固件到期停发及确认接口，即使请求 auto_sp 也保持关闭。不会自动改变国家码、信道、LPI 或其他无线设置。
+- 私有 MCU 的 STA_REC 0x29 仅定义 EMLSR。驱动屏蔽不具备执行路径的 AP EMLMR 通告并隔离 MR 通知。终端能力、DAT 配置和实际工作模式分别报告。不能从终端支持推断 AP 已运行 MR。

@@ -8,6 +8,8 @@ import struct
 def _load(path):
     library = CDLL(str(path))
     library.be14_peers.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
+    if hasattr(library, "be14_policy"):
+        library.be14_policy.argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
     if hasattr(library, "be14_link_details"):
         library.be14_link_details.argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
     library.be14_survey.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
@@ -155,6 +157,52 @@ def _iface(name):
     return b""
 
 
+def radio_policy(iface):
+    """On-demand diagnostic snapshot. No grant is inferred from a driver table."""
+    name = _iface(iface)
+    if (not hasattr(library, "be14_policy") or not 0 < len(name) < 16
+            or b"/" in name or name in (b".", b"..")):
+        return None
+    from socket import socket, AF_INET, SOCK_DGRAM
+    try:
+        ap = _mac((Path("/sys/class/net") / iface / "address").read_text().strip())
+        if not ap:
+            return None
+        buf = create_string_buffer(65535)
+        with socket(AF_INET, SOCK_DGRAM) as sock:
+            count = library.be14_policy(sock.fileno(), name, ap, buf, len(buf))
+    except (OSError, ValueError):
+        return None
+    if count != -2 and not 0 <= count <= 46:
+        return None
+    channel, eml, six, compiled, device, phase, code, expiry = struct.unpack_from("<6BHI", buf, 10)
+    result = dict(bssid=ap.hex(":"), channel=channel,
+                  eml_config=("disabled", "emlsr", "emlmr")[eml],
+                  emlmr_operational=None, emlmr_control=False,
+                  emlmr_blocked="no_mr_starec_or_ack", six_ghz=bool(six))
+    if buf[:4] == b"BWP2":
+        wm, wa, stop, _, epoch = struct.unpack_from("<8s8sBBQ", buf, 114)
+        result.update(wm_build=wm.rstrip(b"\0").decode("ascii") or None,
+                      wa_build=wa.rstrip(b"\0").decode("ascii") or None,
+                      driver_epoch=epoch, emlmr_firmware="unverified", firmware_lease=False,
+                      afc_stop=("none", "pending", "command_ack")[stop])
+    if not six:
+        return result
+    # Mirror the HE operation field selection, not a measured RF power.
+    mode = ("LPI", "SP", "LPI+SP")[device] if phase == 3 else "LPI"
+    result.update(he_power_mode=mode, afc_compiled=bool(compiled),
+                  afc_state=("idle", "disabled", "hold", "run")[phase] if compiled else "not_built",
+                  response_code=code if compiled and (phase == 3 or code) else None,
+                  expiry_raw=expiry or None, grant_verified=False, auto_sp=False,
+                  table_state="invalid" if count == -2 else "unavailable", limits_20mhz=[])
+    if count > 0:
+        result["table_state"] = "observed"
+        result["limits_20mhz"] = [
+            dict(center_mhz=5955 + 20 * index, limit_dbm=half / 2)
+            for index, half in struct.iter_unpack("Bb", buf[22:22 + 2 * count])]
+    return result
+
+
 def link_details(iface):
     """Read BML9 on demand. Active means enabled by the driver's TID maps."""
     name = _iface(iface)
@@ -174,11 +222,13 @@ def link_details(iface):
     if not 0 < n <= 544:
         return []
     _, cookie = _HEADER.unpack_from(buf)
+    extended = buf[:4] == b"BMLA"
     detail = struct.Struct("<6s6s6sBQQBBBBHHHBB")
+    stride = detail.size + (3 if extended else 0)
     seen, owners, result = set(), set(), []
     for i in range(n):
         (bssid, link, owner, role, generation, ticket, setup, _, link_id, caps,
-         valid, active, nstr, dl, ul) = detail.unpack_from(buf, _HEADER.size + i * detail.size)
+         valid, active, nstr, dl, ul) = detail.unpack_from(buf, _HEADER.size + i * stride)
         if link in seen:
             return []
         seen.add(link)
@@ -192,6 +242,11 @@ def link_details(iface):
                    link_id=link_id, valid_links=valid, active_links=active, nstr_bitmap=nstr,
                    tid_map_dl=dl, tid_map_ul=ul, emlsr_capable=bool(caps & 1),
                    emlmr_capable=bool(caps & 2), epcs_capable=bool(caps & 4))
+        if extended:
+            delay, bitmap, _ = struct.unpack_from("<BBB", buf, _HEADER.size + i * stride + detail.size)
+            row.update(emlmr_delay_code=delay if caps & 2 else None,
+                       emlmr_wtbl_band_mask=None if bitmap == 255 else bitmap,
+                       emlmr_operational=None, emlmr_control=False)
         if caps & 8:
             row["mscs_capable"] = True
         result.append(row)
