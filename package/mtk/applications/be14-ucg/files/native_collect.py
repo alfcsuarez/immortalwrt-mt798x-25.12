@@ -180,6 +180,12 @@ def radio_policy(iface):
                   eml_config=("disabled", "emlsr", "emlmr")[eml],
                   emlmr_operational=None, emlmr_control=False,
                   emlmr_blocked="no_mr_starec_or_ack", six_ghz=bool(six))
+    if buf[:4] == b"BWP2":
+        wm, wa, stop, _, epoch = struct.unpack_from("<8s8sBBQ", buf, 114)
+        result.update(wm_build=wm.rstrip(b"\0").decode("ascii") or None,
+                      wa_build=wa.rstrip(b"\0").decode("ascii") or None,
+                      driver_epoch=epoch, emlmr_firmware="unverified", firmware_lease=False,
+                      afc_stop=("none", "pending", "command_ack")[stop])
     if not six:
         return result
     # Mirror the HE operation field selection, not a measured RF power.
@@ -216,11 +222,13 @@ def link_details(iface):
     if not 0 < n <= 544:
         return []
     _, cookie = _HEADER.unpack_from(buf)
+    extended = buf[:4] == b"BMLA"
     detail = struct.Struct("<6s6s6sBQQBBBBHHHBB")
+    stride = detail.size + (3 if extended else 0)
     seen, owners, result = set(), set(), []
     for i in range(n):
         (bssid, link, owner, role, generation, ticket, setup, _, link_id, caps,
-         valid, active, nstr, dl, ul) = detail.unpack_from(buf, _HEADER.size + i * detail.size)
+         valid, active, nstr, dl, ul) = detail.unpack_from(buf, _HEADER.size + i * stride)
         if link in seen:
             return []
         seen.add(link)
@@ -234,6 +242,11 @@ def link_details(iface):
                    link_id=link_id, valid_links=valid, active_links=active, nstr_bitmap=nstr,
                    tid_map_dl=dl, tid_map_ul=ul, emlsr_capable=bool(caps & 1),
                    emlmr_capable=bool(caps & 2), epcs_capable=bool(caps & 4))
+        if extended:
+            delay, bitmap, _ = struct.unpack_from("<BBB", buf, _HEADER.size + i * stride + detail.size)
+            row.update(emlmr_delay_code=delay if caps & 2 else None,
+                       emlmr_wtbl_band_mask=None if bitmap == 255 else bitmap,
+                       emlmr_operational=None, emlmr_control=False)
         if caps & 8:
             row["mscs_capable"] = True
         result.append(row)

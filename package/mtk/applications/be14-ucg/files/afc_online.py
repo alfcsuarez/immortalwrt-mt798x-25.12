@@ -123,11 +123,25 @@ def post(cfg, url, request):
         conn.close()
 
 
+def elapsed():
+    # Include suspend in the relative deadline on Linux.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+def radio_stamp(view):
+    return [view.get(k) for k in ("driver_epoch", "wm_build", "wa_build",
+                                  "he_power_mode", "afc_stop", "response_code")]
+
+
 def binding(cfg):
     from native_collect import radio_policy
     view = radio_policy(cfg["interface"])
     if not view or not view["six_ghz"] or view["bssid"] != cfg["bssid"]:
         raise ValueError("wrong radio")
+    if view.get("afc_stop", "none") != "none":
+        raise ValueError("radio quarantined")
     return view
 
 
@@ -138,7 +152,7 @@ def revision():
 
 def inquire(cfg):
     stamp = revision()
-    start = time.monotonic()
+    start = elapsed()
     wall = time.time()
     url, request = prepare(cfg, wall)
     before = binding(cfg)
@@ -148,7 +162,7 @@ def inquire(cfg):
     after = binding(cfg)
     now = time.time()
     if (not os.path.exists(CLOCK) or cfg != read_config() or revision() != stamp or before != after or
-            abs(now - wall - (time.monotonic() - start)) > 2):
+            abs(now - wall - (elapsed() - start)) > 2):
         raise ValueError("changed during inquiry")
     result = review(request, response, after, now)
     ttl = min(result["remaining_seconds"], int(cfg["location_valid_until"] - now), MAX_AGE)
@@ -161,9 +175,10 @@ def inquire(cfg):
     result.update(state="response_received", remaining_seconds=ttl,
                   primary_20mhz_listed=covered, table_state=after["table_state"],
                   afc_state=after["afc_state"], expiry_raw=after["expiry_raw"],
-                  time_state="expiring" if ttl <= 300 else "current", config_stamp=stamp, auto_sp_requested=cfg.get("auto_sp", False),
+                  time_state="expiring" if ttl <= 300 else "current", config_stamp=stamp,
+                  radio_stamp=radio_stamp(after), auto_sp_requested=cfg.get("auto_sp", False),
                   sp_blocked="no_enforced_wext_lease", observed_at=now,
-                  deadline=time.monotonic() + ttl, valid_until=now + ttl,
+                  deadline=elapsed() + ttl, valid_until=now + ttl,
                   interface=cfg["interface"], bssid=after["bssid"], channel=after["channel"])
     return result
 
@@ -191,14 +206,15 @@ def current(data, wall, mono):
 
 
 def checked(data):
-    data = current(data, time.time(), time.monotonic())
+    data = current(data, time.time(), elapsed())
     if data["state"] == "response_received":
         if not os.path.exists(CLOCK):
             return inactive("clock_unavailable")
         if revision() != data["config_stamp"]:
             return inactive("configuration_changed")
         view = binding(data)
-        if (view["channel"] != data["channel"] or view["table_state"] != data["table_state"]
+        if (radio_stamp(view) != data.get("radio_stamp") or
+                view["channel"] != data["channel"] or view["table_state"] != data["table_state"]
                 or view["afc_state"] != data["afc_state"] or view["expiry_raw"] != data["expiry_raw"]):
             return inactive("radio_changed")
     return data
@@ -251,7 +267,7 @@ def run():
                 finally:
                     signal.alarm(0)
                 retry = 30
-                delay = max(15, (data["deadline"] - time.monotonic()) * 0.8)
+                delay = max(15, (data["deadline"] - elapsed()) * 0.8)
             except ssl.SSLError:
                 data = inactive("tls_failed")
                 delay = retry
@@ -265,9 +281,9 @@ def run():
             if event != last or data["state"] == "response_received":
                 print("AFC:", *event, flush=True)
                 last = event
-            wake = time.monotonic() + delay
-            while time.monotonic() < wake:
-                time.sleep(min(15, max(0, wake - time.monotonic())))
+            wake = elapsed() + delay
+            while elapsed() < wake:
+                time.sleep(min(15, max(0, wake - elapsed())))
                 if data["state"] == "response_received":
                     try:
                         live = checked(data)
