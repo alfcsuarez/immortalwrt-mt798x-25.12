@@ -243,6 +243,46 @@ static unsigned detail_mask(const uint8_t p[2])
 	return p[0] | ((unsigned)p[1] << 8);
 }
 
+/* BWP1: diagnostics, never a regulatory decision or a transmit command.
+ * Collapse each pair of driver-adjusted half-dB limits to the lower
+ * equivalent at 20 MHz. Reject the whole table on inconsistent entries. */
+int be14_policy(int fd, const char *name, const uint8_t *ap, uint8_t *buf, size_t size)
+{
+	if (!buf || size < UINT16_MAX || !ap || !valid_mac(ap) ||
+	    !advertised(PARAM "policy_abi"))
+		return -1;
+	memset(buf, 0, 114);
+	if (get(fd, name, TABLE, 0x4d3e, buf, 114) != 114 ||
+	    memcmp(buf, "BWP1", 4) || memcmp(buf + 4, ap, 6) ||
+	    !buf[10] || buf[10] > 233 || buf[11] > 2 || buf[12] > 1 ||
+	    buf[13] > buf[12] || buf[14] > 2 || buf[15] > 3)
+		return -1;
+	if (buf[12] && buf[10] != 2 && (buf[10] - 1) % 4)
+		return -1;
+	if (!buf[13] && nonzero(buf + 14, 100))
+		return -1;
+	if (buf[15] != 3 || buf[16] || buf[17])
+		return nonzero(buf + 22, 92) ? -1 : 0;
+	if (!buf[14] || !nonzero(buf + 18, 4))
+		return -2;
+	int count = 0;
+	for (int i = 0; i < 46; i++) {
+		int psd = (int8_t)buf[22 + 2*i], eirp = (int8_t)buf[23 + 2*i];
+		if ((psd == 127 && eirp == 127) || (psd == 126 && eirp == 126))
+			continue;
+		/* The vendor also uses zero for missing values. Do not infer
+		 * a usable limit from an ambiguous zero-initialized pair. */
+		if (!psd && !eirp)
+			continue;
+		if (!psd || !eirp || psd > 72 || eirp > 72 || psd == -128 || eirp == -128)
+			return -2;
+		buf[22 + 2*count] = i;
+		buf[23 + 2*count] = (uint8_t)(psd + 26 < eirp ? psd + 26 : eirp);
+		count++;
+	}
+	return count ? count : -2;
+}
+
 int be14_link_details(int fd, const char *name, const uint8_t *ap, void *work, size_t size)
 {
 	struct header *h = work;

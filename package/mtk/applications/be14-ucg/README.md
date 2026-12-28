@@ -212,3 +212,16 @@ UCG 可按 SSID 下发 BSS 转换（802.11v）、UAPSD、DTIM、组密钥更新�
 - 6 GHz 页面只展示已配置的静态边缘打孔位图。实际可用带宽需查无线链路和终端数据。
 
 验收时分别记录单链路和多链路下的 IPv4、IPv6 双向吞吐、重传率、CPU、PPE 绑定和 WHNAT 计数。测试单链路退出、CAC 成功与失败、协商拒绝与超时、恢复配置后重新关联。确认其余频段继续转发，核对每个协议 ID 与同一终端的实际链路地址。
+
+### 无线策略只读诊断
+
+使用 `be14-ucg-status --radio-policy rax0` 读取指定 AP，接口名按实际部署填写。
+`--watch-radio-policy rax0` 在前台每 10 秒读取一次，仅在状态变化时输出一行 JSON，Ctrl+C 停止。
+默认不启动监控，不写配置，不参与 Inform 轮询。旧驱动、接口不匹配或读取失败返回 unavailable。
+
+- eml_config 是 AP 的配置回读。终端能力另见 BML9。当前驱动没有可验证的 EMLMR 运行确认，emlmr_operational 保持 null。
+- he_power_mode 按驱动构造 HE 操作字段的分支推导，不能证明 AP 正在发射。afc_state 区分未编译、空闲、停用、等待和运行。
+- limits_20mhz 只列出驱动响应表中可解析的 20 MHz 中心频率与调整后功率上限，取 EIRP 与 PSD 加 13 dB 的较小值。空表、异常值和不完整的功率对不能当作许可。未推算宽信道授权。
+- expiry_raw 原样保留驱动数值。缺少可信授权服务及时间基准，无法确认有效期。grant_verified 和 auto_sp 固定为 false。当前 WEXT 固件不使用此快照改变发射功率。
+
+可选用法 `be14-ucg-status --watch-radio-policy rax0 request.json response.json`。仅在前台离线比对单条 AFC 1.4 请求及应答，无需上传文件。使用应答中的 UTC 到期时间和本机时钟，提前 5 分钟提示，过期后不再输出离线频率。仅与驱动核对 20 MHz。另列响应明确给出的 40/80/160/320 MHz 中心频率与上限。提供频率区间时必须完整覆盖，多个上限取较小值。只读文件不验证设备位置、服务端身份或硬件能力，不能替代 AFC 服务。请求可能包含位置及设备标识，请限制文件权限。

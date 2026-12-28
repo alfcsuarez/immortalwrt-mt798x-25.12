@@ -8,6 +8,8 @@ import struct
 def _load(path):
     library = CDLL(str(path))
     library.be14_peers.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
+    if hasattr(library, "be14_policy"):
+        library.be14_policy.argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
     if hasattr(library, "be14_link_details"):
         library.be14_link_details.argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
     library.be14_survey.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
@@ -153,6 +155,45 @@ def _iface(name):
     if isinstance(name, str) and name.isascii() and "\0" not in name:
         return name.encode()
     return b""
+
+
+def radio_policy(iface):
+    """On-demand diagnostic snapshot. No grant is inferred from a driver table."""
+    name = _iface(iface)
+    if (not hasattr(library, "be14_policy") or not 0 < len(name) < 16
+            or b"/" in name or name in (b".", b"..")):
+        return None
+    from socket import socket, AF_INET, SOCK_DGRAM
+    try:
+        ap = _mac((Path("/sys/class/net") / iface / "address").read_text().strip())
+        if not ap:
+            return None
+        buf = create_string_buffer(65535)
+        with socket(AF_INET, SOCK_DGRAM) as sock:
+            count = library.be14_policy(sock.fileno(), name, ap, buf, len(buf))
+    except (OSError, ValueError):
+        return None
+    if count != -2 and not 0 <= count <= 46:
+        return None
+    channel, eml, six, compiled, device, phase, code, expiry = struct.unpack_from("<6BHI", buf, 10)
+    result = dict(bssid=ap.hex(":"), channel=channel,
+                  eml_config=("disabled", "emlsr", "emlmr")[eml],
+                  emlmr_operational=None, six_ghz=bool(six))
+    if not six:
+        return result
+    # Mirror the HE operation field selection, not a measured RF power.
+    mode = ("LPI", "SP", "LPI+SP")[device] if phase == 3 else "LPI"
+    result.update(he_power_mode=mode, afc_compiled=bool(compiled),
+                  afc_state=("idle", "disabled", "hold", "run")[phase] if compiled else "not_built",
+                  response_code=code if compiled and (phase == 3 or code) else None,
+                  expiry_raw=expiry or None, grant_verified=False, auto_sp=False,
+                  table_state="invalid" if count == -2 else "unavailable", limits_20mhz=[])
+    if count > 0:
+        result["table_state"] = "observed"
+        result["limits_20mhz"] = [
+            dict(center_mhz=5955 + 20 * index, limit_dbm=half / 2)
+            for index, half in struct.iter_unpack("Bb", buf[22:22 + 2 * count])]
+    return result
 
 
 def link_details(iface):

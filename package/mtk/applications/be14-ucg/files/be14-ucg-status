@@ -81,6 +81,34 @@ def ipv6_status():
 
 
 def main():
+    if sys.argv[1:2] in (["--radio-policy"], ["--watch-radio-policy"]):
+        from native_collect import radio_policy
+        import time
+        if len(sys.argv) not in (3, 5):
+            sys.exit("Specify AP interface [request.json response.json]")
+        watch = sys.argv[1] == "--watch-radio-policy"
+        previous = None
+        while True:
+            sample = radio_policy(sys.argv[2]) or {"status": "unavailable"}
+            if len(sys.argv) == 5:
+                from afc_review import load_exchange, review
+                try:
+                    sample["offline"] = review(load_exchange(sys.argv[3]),
+                                               load_exchange(sys.argv[4]), sample)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    sample["offline"] = {"time_state": "invalid", "grant_verified": False}
+            # Suppress countdown ticks, keep expiry/renewal and power changes.
+            key = sample.copy()
+            if "offline" in sample:
+                key["offline"] = sample["offline"].copy()
+                key["offline"].pop("remaining_seconds", None)
+            if key != previous:
+                print(json.dumps(dict(sample, observed_at=int(time.time())),
+                                 separators=(",", ":")), flush=True)
+                previous = key
+            if not watch:
+                return
+            time.sleep(10)
     if len(sys.argv) > 1 and sys.argv[1] in ("--link-local", "--unlink-local"):
         try:
             if sys.argv[1] == "--unlink-local" and len(sys.argv) != 2:
