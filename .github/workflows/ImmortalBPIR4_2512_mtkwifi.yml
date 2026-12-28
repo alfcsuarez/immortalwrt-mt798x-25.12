@@ -30,15 +30,17 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext libncurses-dev libssl-dev python3-setuptools \
-            rsync swig unzip zlib1g-dev file wget libelf-dev ccache git jq
+            rsync swig unzip zlib1g-dev file wget libelf-dev ccache git jq zstd
 
       - name: Generate cache keys
         id: cache-key
         run: |
-          echo "ccache_period=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
+          STAMP="$(date +'%Y-%m-%d')-${GITHUB_RUN_ID}"
+          echo "ccache_key=ccache-immortalwrt-BPI-R4-25.12-main-${STAMP}" >> "$GITHUB_OUTPUT"
+          echo "gocargo_key=gocargo-immortalwrt-BPI-R4-25.12-main-${STAMP}" >> "$GITHUB_OUTPUT"
 
       - name: Restore toolchain cache
         uses: klever1988/cachewrtbuild@54ed4fe2f7d8b5cfbc0b928c159266ee892c2d3d
@@ -52,9 +54,21 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-immortalwrt-BPI-R4-25.12-main-${{ steps.cache-key.outputs.ccache_period }}
+          key: ${{ steps.cache-key.outputs.ccache_key }}
           restore-keys: |
             ccache-immortalwrt-BPI-R4-25.12-main-
+
+      - name: Restore Go and Cargo caches
+        id: gocargo-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .gocache
+            dl/go-mod-cache
+            dl/cargo
+          key: ${{ steps.cache-key.outputs.gocargo_key }}
+          restore-keys: |
+            gocargo-immortalwrt-BPI-R4-25.12-main-
 
       - name: Update and install feeds
         run: |
@@ -141,27 +155,109 @@ jobs:
           sed -i '/^CONFIG_EN_HWIFI_NPU_SUPPORT=/d; /^# CONFIG_EN_HWIFI_NPU_SUPPORT is not set$/d' .config
           printf '# CONFIG_EN_HWIFI_NPU_SUPPORT is not set\n' >> .config
           sed -i '/^CONFIG_KERNEL_NET_MEDIATEK_HNAT=/d; /^CONFIG_KERNEL_MEDIATEK_NETSYS_/d; /^# CONFIG_KERNEL_MEDIATEK_NETSYS_.* is not set$/d' .config
+          sed -i '/^CONFIG_GOLANG_BUILD_CACHE_DIR=/d' .config
+          printf 'CONFIG_GOLANG_BUILD_CACHE_DIR="%s/.gocache"\n' "$GITHUB_WORKSPACE" >> .config
           make defconfig
           grep -qx 'CONFIG_PACKAGE_rpcd-mod-router-status=y' .config
           grep -qx 'CONFIG_PACKAGE_luci-app-hqos-mtk=y' .config
 
+      - name: Compute Rust host cache key
+        id: rust-key
+        run: |
+          RUST_FEED_HASH=$(find feeds/packages/lang/rust -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)
+          TARGET_HASH=$(grep -E '^CONFIG_(ARCH|CPU_TYPE|LIBC|TARGET_BOARD|TARGET_SUBTARGET|AUTOREMOVE)=' .config | LC_ALL=C sort | sha256sum | cut -c1-12)
+          TC_HASH=$(git log -n 1 --format=%h -- toolchain/ tools/ 2>/dev/null || echo "none")
+          echo "key=rust-host-immortalwrt-BPI-R4-25.12-main-${RUST_FEED_HASH}-${TARGET_HASH}-${TC_HASH}" >> "$GITHUB_OUTPUT"
+
       - name: Download dependencies
         run: |
           make download -j$(nproc)
-          find dl -size -1024c -exec ls -l {} \;
-          find dl -size -1024c -exec rm -f {} \;
+          find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
+          find dl -maxdepth 1 -type f -size -1024c -exec rm -f {} \;
         timeout-minutes: 120
+
+      - name: Restore Rust host toolchain cache
+        id: rust-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .rust-host-cache
+          key: ${{ steps.rust-key.outputs.key }}
+
+      - name: Unpack Rust host toolchain cache
+        if: steps.rust-restore.outputs.cache-hit == 'true'
+        run: |
+          if [ -f .rust-host-cache/rust-host.tar.zst ]; then
+            tar --zstd -xf .rust-host-cache/rust-host.tar.zst -C "$GITHUB_WORKSPACE"
+            for rust_dir in build_dir/target-*/host/rustc-*-src; do
+              [ -d "$rust_dir" ] || continue
+              touch -d "3 seconds ago" "$rust_dir"/.prepared* 2>/dev/null || true
+              touch -d "2 seconds ago" "$rust_dir"/.configured 2>/dev/null || true
+              touch -d "1 second ago" "$rust_dir"/.built 2>/dev/null || true
+            done
+            if [ -f staging_dir/hostpkg/stamp/.rust_installed ]; then
+              touch staging_dir/hostpkg/stamp/.rust_installed
+            fi
+            echo "Restored prebuilt Rust host toolchain from cache."
+          fi
 
       - name: Compile firmware
         id: compile
         run: |
           make -j$(nproc) || make -j$(($(nproc)/2 + 1)) || make -j1 V=s
           staging_dir/host/bin/ccache --show-stats || true
-          du -sh .ccache || true
+          du -sh .ccache .gocache dl/go-mod-cache dl/cargo 2>/dev/null || true
           echo "status=success" >> $GITHUB_OUTPUT
         timeout-minutes: 480
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 8G
+          CCACHE_SLOPPINESS: time_macros
+
+      - name: Pack Rust host toolchain cache
+        id: pack-rust
+        if: steps.compile.outputs.status == 'success' && steps.rust-restore.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          rm -rf .rust-host-cache
+          mkdir -p .rust-host-cache
+          MANIFESTS=$(ls staging_dir/target-*/host/lib/rustlib/manifest-* 2>/dev/null || true)
+          if [ -n "$MANIFESTS" ] && [ -f staging_dir/hostpkg/stamp/.rust_installed ]; then
+            {
+              sed -n "s|^file:${GITHUB_WORKSPACE}/||p" $MANIFESTS | grep -v '/lib/rustlib/'
+              for d in staging_dir/target-*/host/lib/rustlib; do [ -d "$d" ] && echo "$d"; done
+              echo "staging_dir/hostpkg/stamp/.rust_installed"
+              for f in build_dir/target-*/host/rustc-*-src/.prepared* \
+                       build_dir/target-*/host/rustc-*-src/.configured \
+                       build_dir/target-*/host/rustc-*-src/.built; do
+                [ -e "$f" ] && echo "$f"
+              done
+            } | sort -u | while IFS= read -r p; do
+              [ -e "$p" ] && printf '%s\n' "$p"
+            done > .rust-host-cache/files.list
+            if [ -s .rust-host-cache/files.list ]; then
+              tar --zstd -cf .rust-host-cache/rust-host.tar.zst -T .rust-host-cache/files.list
+              rm -f .rust-host-cache/files.list
+              ls -lh .rust-host-cache/rust-host.tar.zst
+              echo "packed=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save Rust host toolchain cache
+        if: steps.compile.outputs.status == 'success' && steps.rust-restore.outputs.cache-hit != 'true' && steps.pack-rust.outputs.packed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .rust-host-cache
+          key: ${{ steps.rust-key.outputs.key }}
+
+      - name: Save Go and Cargo caches
+        if: steps.compile.outputs.status == 'success' && steps.gocargo-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .gocache
+            dl/go-mod-cache
+            dl/cargo
+          key: ${{ steps.gocargo-restore.outputs.cache-primary-key }}
 
       - name: Save ccache
         if: steps.compile.outputs.status == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
@@ -178,16 +274,22 @@ jobs:
           CACHE_SCOPE: immortalwrt-BPI-R4-25.12-main
           CCACHE_PREFIX: ccache-immortalwrt-BPI-R4-25.12-main-
           TOOLCHAIN_PREFIX: immortalwrt-BPI-R4-25.12-main-cache-openwrt-
+          RUST_PREFIX: rust-host-immortalwrt-BPI-R4-25.12-main-
+          GOCARGO_PREFIX: gocargo-immortalwrt-BPI-R4-25.12-main-
           CURRENT_CCACHE_KEY: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+          CURRENT_RUST_KEY: ${{ steps.rust-key.outputs.key }}
+          CURRENT_GOCARGO_KEY: ${{ steps.gocargo-restore.outputs.cache-primary-key }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const scope = process.env.CACHE_SCOPE;
-            const ccachePrefix = process.env.CCACHE_PREFIX;
-            const toolchainPrefix = process.env.TOOLCHAIN_PREFIX;
-            const currentCcacheKey = process.env.CURRENT_CCACHE_KEY;
+            const tracked = [
+              { prefix: process.env.CCACHE_PREFIX, keepKey: process.env.CURRENT_CCACHE_KEY },
+              { prefix: process.env.TOOLCHAIN_PREFIX, keepKey: '' },
+              { prefix: process.env.RUST_PREFIX, keepKey: process.env.CURRENT_RUST_KEY },
+              { prefix: process.env.GOCARGO_PREFIX, keepKey: process.env.CURRENT_GOCARGO_KEY },
+            ];
 
             const caches = [];
             for (let page = 1; ; page += 1) {
@@ -211,45 +313,27 @@ jobs:
               return rightTime - leftTime;
             };
 
-            const ccacheCaches = caches
-              .filter((cache) => (cache.key || '').startsWith(ccachePrefix))
-              .sort(byNewest);
-            const staleCcacheCaches = ccacheCaches.filter((cache) => cache.key !== currentCcacheKey);
+            const staleCaches = [];
+            const summary = [];
+            for (const { prefix, keepKey } of tracked) {
+              const matching = caches
+                .filter((cache) => (cache.key || '').startsWith(prefix))
+                .sort(byNewest);
+              const hasKeepKey = keepKey && matching.some((cache) => cache.key === keepKey);
+              const stale = hasKeepKey
+                ? matching.filter((cache) => cache.key !== keepKey)
+                : matching.slice(1);
+              staleCaches.push(...stale.map((cache) => ({ prefix, cache })));
+              summary.push(`${prefix}: keep=${hasKeepKey ? keepKey : (matching[0]?.key || 'none')}, delete=${stale.length}`);
+            }
 
-            const toolchainCaches = caches
-              .filter((cache) => {
-                const key = cache.key || '';
-                return key.startsWith(toolchainPrefix);
-              })
-              .sort(byNewest);
-            const staleToolchainCaches = toolchainCaches.slice(1);
-
-            const staleCaches = [...staleCcacheCaches, ...staleToolchainCaches];
             if (staleCaches.length === 0) {
-              core.info(
-                `No stale caches to delete for prefixes: ${ccachePrefix} , ${toolchainPrefix}`
-              );
+              core.info(`No stale caches to delete. ${summary.join(' | ')}`);
               return;
             }
 
-            const deletedPrefixes = [...new Set(
-              staleCaches.map((cache) => {
-                const key = cache.key || '';
-                if (key.startsWith(ccachePrefix)) {
-                  return ccachePrefix;
-                }
-                if (key.startsWith(toolchainPrefix)) {
-                  return toolchainPrefix;
-                }
-                return `unmatched:${scope}`;
-              })
-            )];
-
-            core.info(`Deleting stale caches for key prefixes: ${deletedPrefixes.join(', ')}`);
-
-            for (const cache of staleCaches) {
-              const prefix = (cache.key || '').startsWith(ccachePrefix) ? ccachePrefix : toolchainPrefix;
-              core.info(`Deleting cache with prefix ${prefix}: ${cache.key} (${cache.id})`);
+            for (const { prefix, cache } of staleCaches) {
+              core.info(`Deleting stale cache [${prefix}]: ${cache.key} (${cache.id})`);
               await github.request('DELETE /repos/{owner}/{repo}/actions/caches/{cache_id}', {
                 owner,
                 repo,
@@ -257,12 +341,7 @@ jobs:
               });
             }
 
-            core.info(
-              `Deleted ${staleCaches.length} stale cache(s). ` +
-              `Kept ccache key: ${currentCcacheKey || 'none'}. ` +
-              `Kept toolchain cache count: ${toolchainCaches.length > 0 ? 1 : 0}. ` +
-              `Tracked prefixes: ${ccachePrefix}, ${toolchainPrefix}.`
-            );
+            core.info(`Deleted ${staleCaches.length} stale cache(s). ${summary.join(' | ')}`);
 
       - name: Prepare firmware artifacts
         if: success()
