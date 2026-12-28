@@ -12,7 +12,7 @@ v2: Add tunnel over IPSec hardware offload
 
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
-@@ -711,6 +711,15 @@ nf_flow_rule_route_common(struct net *ne
+@@ -711,6 +711,15 @@
  		return -1;
  
  	tuple = &flow->tuplehash[dir].tuple;
@@ -30,7 +30,7 @@ v2: Add tunnel over IPSec hardware offload
  		struct flow_action_entry *entry;
 --- a/include/net/flow_offload.h
 +++ b/include/net/flow_offload.h
-@@ -186,6 +186,7 @@ enum flow_action_id {
+@@ -186,6 +186,7 @@
  	FLOW_ACTION_VLAN_POP_ETH,
  	FLOW_ACTION_CONTINUE,
  	FLOW_ACTION_IPSEC_PUSH,
@@ -38,7 +38,7 @@ v2: Add tunnel over IPSec hardware offload
  	NUM_FLOW_ACTIONS,
  };
  
-@@ -332,6 +333,10 @@ struct flow_action_entry {
+@@ -332,6 +333,10 @@
  		struct {
  			struct xfrm_state xs;
  		} ipsec;
@@ -51,16 +51,16 @@ v2: Add tunnel over IPSec hardware offload
  };
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -13,6 +13,8 @@
+@@ -12,6 +12,8 @@
+ #include <net/dst.h>
  #include <linux/if_pppox.h>
  #include <linux/ppp_defs.h>
- 
-+extern int (*mtk_flow_tnl_offload)(const struct net_device_path *path, u32 *entry);
 +
++extern int (*mtk_flow_tnl_offload)(const struct net_device_path *path, u32 *entry);
+ 
  struct nf_flowtable;
  struct nf_flow_rule;
- struct flow_offload;
-@@ -156,6 +158,10 @@ struct flow_offload_tuple {
+@@ -156,6 +158,10 @@
  			u32		iifidx;
  		} tc;
  	};
@@ -71,7 +71,7 @@ v2: Add tunnel over IPSec hardware offload
  };
  
  struct flow_offload_tuple_rhash {
-@@ -218,6 +224,10 @@ struct nf_flow_route {
+@@ -231,6 +237,10 @@
  			u8			h_dest[ETH_ALEN];
  		} out;
  		enum flow_offload_xmit_type	xmit_type;
@@ -84,7 +84,7 @@ v2: Add tunnel over IPSec hardware offload
  
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
-@@ -140,6 +140,9 @@ static int flow_offload_fill_route(struc
+@@ -155,6 +155,9 @@
  		break;
  	}
  	flow_tuple->xmit_type = route->tuple[dir].xmit_type;
@@ -94,7 +94,7 @@ v2: Add tunnel over IPSec hardware offload
  
  	return 0;
  }
-@@ -203,6 +206,12 @@ static void flow_offload_route_release(s
+@@ -218,6 +221,12 @@
  {
  	nft_flow_dst_release(flow, FLOW_OFFLOAD_DIR_ORIGINAL);
  	nft_flow_dst_release(flow, FLOW_OFFLOAD_DIR_REPLY);
@@ -106,4 +106,4 @@ v2: Add tunnel over IPSec hardware offload
 +	flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.npu.dst = NULL;
  }
  
- void flow_offload_free(struct flow_offload *flow)
+ static void flow_offload_free_rcu(struct rcu_head *rcu_head)

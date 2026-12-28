@@ -23,7 +23,7 @@ index e1a5010..a7c7527 100644
  #define MACVLAN_HASH_BITS	8
  #define MACVLAN_HASH_SIZE	(1<<MACVLAN_HASH_BITS)
  #define MACVLAN_DEFAULT_BC_QUEUE_LEN	1000
-@@ -1162,6 +1167,20 @@ static int macvlan_dev_get_iflink(const struct net_device *dev)
+@@ -1171,6 +1176,20 @@
  	return READ_ONCE(vlan->lowerdev->ifindex);
  }
  
@@ -44,7 +44,7 @@ index e1a5010..a7c7527 100644
  static const struct ethtool_ops macvlan_ethtool_ops = {
  	.get_link		= ethtool_op_get_link,
  	.get_link_ksettings	= macvlan_ethtool_get_link_ksettings,
-@@ -1196,6 +1215,9 @@ static const struct net_device_ops macvlan_netdev_ops = {
+@@ -1196,6 +1215,9 @@
  	.ndo_fdb_add		= macvlan_fdb_add,
  	.ndo_fdb_del		= macvlan_fdb_del,
  	.ndo_fdb_dump		= ndo_dflt_fdb_dump,

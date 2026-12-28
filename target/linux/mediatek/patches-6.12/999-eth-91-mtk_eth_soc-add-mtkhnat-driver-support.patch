@@ -11,7 +11,7 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
 
 --- a/drivers/net/ethernet/mediatek/Kconfig
 +++ b/drivers/net/ethernet/mediatek/Kconfig
-@@ -32,4 +32,28 @@ config NET_MEDIATEK_STAR_EMAC
+@@ -32,4 +32,28 @@
  	  This driver supports the ethernet MAC IP first used on
  	  MediaTek MT85** SoCs.
  
@@ -42,25 +42,25 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  endif #NET_VENDOR_MEDIATEK
 --- a/drivers/net/ethernet/mediatek/Makefile
 +++ b/drivers/net/ethernet/mediatek/Makefile
-@@ -11,3 +11,4 @@ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) +
+@@ -11,3 +11,4 @@
  endif
  obj-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_ops.o
  obj-$(CONFIG_NET_MEDIATEK_STAR_EMAC) += mtk_star_emac.o
 +obj-$(CONFIG_NET_MEDIATEK_HNAT) += mtk_hnat/
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
-@@ -40,6 +40,10 @@
- #include "mtk_eth_reset.h"
+@@ -38,6 +38,10 @@
+ #include "mtk_eth_soc.h"
+ #include "mtk_eth_dbg.h"
  #include "mtk_wed.h"
- 
++
 +#if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
 +#include "mtk_hnat/nf_hnat_mtk.h"
 +#endif
-+
+ 
  static int mtk_msg_level = -1;
  module_param_named(msg_level, mtk_msg_level, int, 0);
- MODULE_PARM_DESC(msg_level, "Message level (-1=defaults,0=none,...,16=all)");
-@@ -2954,6 +2958,32 @@ static int mtk_poll_rx(struct napi_struc
+@@ -2953,6 +2957,32 @@
  
  			skb_reserve(skb, NET_SKB_PAD + NET_IP_ALIGN);
  			skb_put(skb, pktlen);
@@ -93,7 +93,7 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  		}
  
  		skb->dev = netdev;
-@@ -2996,8 +3026,10 @@ static int mtk_poll_rx(struct napi_struc
+@@ -2995,8 +3025,10 @@
  				skb_dst_set_noref(skb, &eth->dsa_meta[port]->dst);
  		}
  
@@ -104,7 +104,7 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  
  		if (eth->hwlro && eth->debugfs->hwlro_stats.ebl &&
  		    IS_HW_LRO_RING(ring->ring_no)) {
-@@ -4763,8 +4795,10 @@ static int mtk_open(struct net_device *d
+@@ -4775,8 +4807,10 @@
  		if (err)
  			return err;
  
@@ -115,7 +115,7 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  
  		for (i = 0; i < MTK_MAX_DEVS; i++) {
  			if (!eth->netdev[i])
-@@ -4938,8 +4972,10 @@ static int mtk_stop(struct net_device *d
+@@ -4950,8 +4984,10 @@
  
  	mtk_dma_free(eth);
  
@@ -126,7 +126,7 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  
  	return 0;
  }
-@@ -7581,6 +7617,7 @@ static int mtk_probe(struct platform_dev
+@@ -7494,6 +7530,7 @@
  		};
  	}
  
@@ -134,7 +134,7 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  	if (eth->soc->offload_version) {
  		u8 ppe_num = eth->soc->ppe_num;
  
-@@ -7605,6 +7642,7 @@ static int mtk_probe(struct platform_dev
+@@ -7518,6 +7555,7 @@
  		if (err)
  			goto err_deinit_ppe;
  	}
@@ -142,7 +142,7 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  
  	mtk_eth_debugfs_init(eth);
  
-@@ -7670,7 +7737,9 @@ static int mtk_probe(struct platform_dev
+@@ -7579,7 +7617,9 @@
  
  err_unreg_netdev:
  	mtk_unreg_dev(eth);
@@ -152,12 +152,13 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add mtkhnat driver support
  	/* A netdev opened while probe was still registering can have queued
  	 * the frame-engine reset worker, which takes rtnl and drives the
  	 * hardware; cancel it before anything below is torn down.
-@@ -7672,6 +7710,8 @@ err_deinit_ppe:
+@@ -7589,7 +7629,9 @@
+ 		mtk_napi_del(eth);
+ 		free_netdev(eth->dummy_dev);
+ 	}
 +#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
  	mtk_ppe_deinit(eth);
 +#endif
  	mtk_release_all_muxes(eth);
  	mtk_mdio_cleanup(eth);
  err_free_dev:
- 	mtk_free_dev(eth);
- err_deinit_hw:

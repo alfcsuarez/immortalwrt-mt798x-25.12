@@ -1,0 +1,278 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -73,7 +73,9 @@
+ };
+ struct hnat_slot {
++	struct bridge_sample *bridge;
+ 	struct hnat_owner *owner;
+ 	struct hnat_accounting pending;
+ 	struct hnat_accounting pending_ct;
++	bool bridge_prepared;
+ 	bool prepared;	/* includes a WHNAT prefill without a CT owner */
+ 	u64 generation;
+@@ -84,5 +86,5 @@
+ 	struct hnat_slot *slots;
+ 	unsigned long *roam_bind; /* possible BINDs, including unowned; protected by lock */
+-	unsigned long *poll_active; /* bound, owned epochs only; protected by lock */
++	unsigned long *poll_active; /* bound CT and verified bridge epochs; protected by lock */
+ 	u32 poll_cursor;
+ 	u32 cursor;
+@@ -99,4 +101,7 @@
+ 	struct hnat_accounting mib_read, unowned, prefill, no_ct;
+ 	u64 stale_owner;
++	struct hnat_accounting bridge;
++	u64 bridge_stale, bridge_nomem;
++	u32 bridge_active;
+ 	u64 retire_rule_bytes, retire_rule_packets;
+ 	u64 ct_written_bytes, ct_written_packets;
+@@ -152,4 +157,6 @@
+ }
+ 
++#include "hnat_bridge.h"
++
+ static void owner_free(struct rcu_head *rcu)
+ {
+@@ -296,4 +303,6 @@
+ 	struct hnat_accounting d = hnat_ledger_take(&s->pending);
+ 
++	bridge_forget(p, s);
++	s->bridge_prepared = false;
+ 	s->prepared = false;
+ 	__clear_bit(s - p->slots, p->poll_active);
+@@ -415,4 +424,5 @@
+ 		return -EAGAIN;
+ 	}
++	bridge_validate(h, ppe, slot);
+ 	if (s->owner && !owner_matches(h, ppe, slot))
+ 		retire_stale_locked(p, s);
+@@ -437,4 +447,5 @@
+ 		delta->packets = (r1 >> 16) + ((u64)(r2 & 0xffffff) << 16);
+ 	}
++	bridge_validate(h, ppe, slot);
+ 	if (s->owner && !owner_matches(h, ppe, slot))
+ 		retire_stale_locked(p, s);
+@@ -455,8 +466,11 @@
+ 			p->no_acct++;
+ 	}
+-	delta_note(s->owner, delta);
++	delta_note(s, delta);
+ 	p->mib_read.bytes += delta->bytes;
+ 	p->mib_read.packets += delta->packets;
+-	if (!s->owner || s->owner->prefill)
++	if (s->bridge) {
++		p->bridge.bytes += delta->bytes;
++		p->bridge.packets += delta->packets;
++	} else if (!s->owner || s->owner->prefill)
+ 		record_unattributed(p, s->owner ? &p->prefill : &p->unowned, delta);
+ 	p->reads++;
+@@ -474,5 +488,5 @@
+ 	bool paused = p->paused;
+ 
+-	if (!s->owner || s->owner->prefill || !owner_matches(h, ppe, slot))
++	if (!s->bridge && (!s->owner || s->owner->prefill || !owner_matches(h, ppe, slot)))
+ 		return;
+ 	p->paused = false;
+@@ -609,4 +623,6 @@
+ 	if (p->slots[slot].owner)
+ 		p->slots[slot].owner->identity = *updated;
++	if (p->slots[slot].bridge)
++		bridge_validate(h, ppe, slot);
+ out:
+ 	spin_unlock_bh(&p->lock);
+@@ -832,5 +848,6 @@
+ 			 bool *accepted, struct nf_conn *saved_ct,
+ 			 enum ip_conntrack_info saved_info, bool require_owner,
+-			 const struct net_device *out, u64 tx_cookie, bool routed)
++			 const struct net_device *out, u64 tx_cookie, bool routed,
++			 bool bridge_candidate)
+ {
+ 	struct hnat_account_ppe *p;
+@@ -852,4 +869,9 @@
+ 	s = &p->slots[slot];
+ 	foe = &h->foe_table_cpu[ppe][slot];
++	/* This flag affects observation only. Never veto an existing offload. */
++	bridge_candidate = !ct && !routed && !rx_cookie && !tx_cookie &&
++		(bridge_candidate || (confirm && !require_owner)) &&
++		h->data->version == MTK_HNAT_V3 && account_poll_interval_ms &&
++		hnat_bridge_tuple_verified(skb, entry);
+ 	if (!confirm && ct && !nf_ct_is_template(ct) && !nf_ct_is_dying(ct) &&
+ 	    !READ_ONCE(((struct hnat_account_net *)net_generic(nf_ct_net(ct), account_net_id))->exiting) &&
+@@ -928,4 +950,5 @@
+ 	}
+ 	if (confirm) {
++		bridge_candidate &= s->bridge_prepared;
+ 		confirm_owner = s->owner;
+ 		if ((confirm_owner &&
+@@ -986,4 +1009,6 @@
+ 		memset(&h->acct[ppe][slot], 0, sizeof(h->acct[ppe][slot]));
+ 		s->generation++;
++		if (err)
++			bridge_candidate = false;
+ 		if (err && o) {
+ 			call_rcu(&o->rcu, owner_free);
+@@ -1044,4 +1069,7 @@
+ 	}
+ 	s->prepared = prefill;
++	s->bridge_prepared = prefill && bridge_candidate;
++	if (!prefill && bridge_candidate)
++		bridge_install(h, ppe, slot, entry);
+ 	if (accepted)
+ 		*accepted = true;
+@@ -1056,5 +1084,5 @@
+ {
+ 	return account_commit(h, ppe, slot, skb, entry, prefill, confirm,
+-			      generation, accepted, NULL, 0, false, NULL, 0, false);
++			      generation, accepted, NULL, 0, false, NULL, 0, false, false);
+ }
+ 
+@@ -1062,8 +1090,9 @@
+ 			     struct sk_buff *skb, const struct foe_entry *entry,
+ 			     bool prefill, bool *accepted,
+-			     const struct net_device *out, u64 tx_cookie, bool routed)
++			     const struct net_device *out, u64 tx_cookie, bool routed,
++			     bool bridge_candidate)
+ {
+ 	return account_commit(h, ppe, slot, skb, entry, prefill, false,
+-			      0, accepted, NULL, 0, false, out, tx_cookie, routed);
++			      0, accepted, NULL, 0, false, out, tx_cookie, routed, bridge_candidate);
+ }
+ 
+@@ -1077,5 +1106,5 @@
+ 	 */
+ 	return account_commit(h, ppe, slot, NULL, entry, false, true,
+-			      generation, accepted, ct, ctinfo, true, NULL, 0, false);
++			      generation, accepted, ct, ctinfo, true, NULL, 0, false, false);
+ }
+ 
+@@ -1623,5 +1652,14 @@
+ 		n++;
+ 		p->poll_scanned++;
+-		if (!p->paused && s->owner && !s->owner->prefill) {
++		if (!p->paused && s->bridge) {
++			bridge_validate(h, ppe, slot);
++			if (s->bridge) {
++				err = drain_locked(h, ppe, slot, &d);
++				if (err)
++					p->poll_errors++;
++				else
++					p->poll_reads++;
++			}
++		} else if (!p->paused && s->owner && !s->owner->prefill) {
+ 			if (nf_ct_is_dying(s->owner->ct)) {
+ 				clear_cache = retire_dying_locked(h, ppe, slot);
+@@ -1902,5 +1940,5 @@
+ {
+ 	struct mtk_hnat *h = m->private;
+-	u32 ppe, total_active = 0;
++	u32 ppe, total_active = 0, total_bridge = 0;
+ 	u64 nominal_round_ms;
+ 	seq_printf(m, "experimental_enabled=%u\n", hnat_account_enabled(h));
+@@ -1926,4 +1964,5 @@
+ 				   atomic_read(&p->ps_returned));
+ 		total_active += active;
++		total_bridge += snap.bridge_active;
+ 		seq_printf(m, "ppe=%u paused=%u quarantine=%u reads=%llu read_error=%llu unknown_loss_events=%llu untracked=%llu mismatch=%llu retired=%llu no_acct=%llu discarded_bytes=%llu discarded_packets=%llu retire_rule_unpublished_bytes=%llu retire_rule_unpublished_packets=%llu\n",
+ 			   ppe, snap.paused, snap.quarantined, snap.reads,
+@@ -1949,5 +1988,8 @@
+ 			   snap.roam_bind ? "bind_bitmap" : "linear");
+ 		seq_printf(m, "ppe=%u poll_active_owned_slots=%u poll_selection=owned_bitmap\n",
+-			   ppe, active);
++			   ppe, active - min(active, snap.bridge_active));
++		seq_printf(m, "ppe=%u bridge_bytes=%llu bridge_packets=%llu bridge_active=%u bridge_stale=%llu bridge_nomem=%llu\n",
++			   ppe, snap.bridge.bytes, snap.bridge.packets, snap.bridge_active,
++			   snap.bridge_stale, snap.bridge_nomem);
+ 		seq_printf(m, "ppe=%u poll_last_sample_ms=%llu poll_observed_gap_ms=%llu poll_max_gap_ms=%llu\n",
+ 			   ppe, snap.poll_last_sample_ms, snap.poll_observed_gap_ms,
+@@ -1957,5 +1999,5 @@
+ 		account_poll_interval_ms;
+ 	seq_printf(m, "poll_active_owned_slots_total=%u poll_nominal_round_ms=%llu poll_enabled=%u\n",
+-		   total_active, nominal_round_ms,
++		   total_active - min(total_active, total_bridge), nominal_round_ms,
+ 		   !!account_poll_interval_ms && !!READ_ONCE(h->nf_stat_en));
+ 	seq_puts(m, "poll_freshness=nominal_round_is_not_a_deadline; time_budget_contention_and_keepalive_change_sample_gaps\n");
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -32,5 +32,7 @@
+ 			     struct sk_buff *skb, const struct foe_entry *entry,
+ 			     bool prefill, bool *accepted,
+-			     const struct net_device *out, u64 tx_cookie, bool routed);
++			     const struct net_device *out, u64 tx_cookie, bool routed,
++			     bool bridge_candidate);
++bool hnat_bridge_tuple_verified(struct sk_buff *skb, const struct foe_entry *e);
+ bool hnat_account_tunnel_commit(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			       struct nf_conn *ct, u8 ctinfo,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -2577,4 +2577,51 @@
+ }
+ 
++/* Only observe plain, non-translated bridge traffic. The prefill and
++ * the delayed Wi-Fi confirmation must each prove the wire tuple. */
++bool hnat_bridge_tuple_verified(struct sk_buff *skb, const struct foe_entry *e)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	const struct hnat_ipv6_5t_route *v = &e->ipv6_5t_route;
++	struct hnat_frame frame;
++	struct ipv6hdr buf;
++	const struct ipv6hdr *ip;
++	struct tcpudphdr tmp, *ports;
++
++	if (!skb || !skb->dev || dev_net(skb->dev) != &init_net || skb->sk ||
++	    skb->encapsulation || !skb_mac_header_was_set(skb) ||
++	    skb_mac_offset(skb) < -(int)skb_headroom(skb) ||
++	    skb_mac_offset(skb) > (int)skb_headlen(skb) - ETH_HLEN ||
++	    !is_unicast_ether_addr(eth_hdr(skb)->h_dest) ||
++	    !IS_SPACE_AVAILABLE_HEAD(skb) || !is_magic_tag_valid(skb) ||
++	    skb_hnat_tops(skb) || mtk_npu_rx_meta_find(skb) ||
++	    e->bfib1.sta || e->bfib1.psn || e->bfib1.rmt || e->bfib1.mc ||
++	    !hnat_parse_frame(skb, &frame) || frame.pppoe_sid)
++		return false;
++	if (IS_IPV4_HNAPT(e))
++		return !e->ipv4_hnapt.iblk2.mcast && e->ipv4_hnapt.iblk2.mibf &&
++		       e->ipv4_hnapt.tport_id <= 1 &&
++		       hnat_flow_ipv4_ct_match(skb, e, NULL, 0);
++	if (!IS_IPV6_5T_ROUTE(e) || v->iblk2.mcast || !v->iblk2.mibf ||
++	    v->tport_id > 1 || frame.protocol != htons(ETH_P_IPV6))
++		return false;
++	ip = hnat_frame_ipv6(skb, &frame, &buf);
++	if (!ip || ip->nexthdr != (e->bfib1.udp ? IPPROTO_UDP : IPPROTO_TCP) ||
++	    ntohs(ip->payload_len) < sizeof(tmp))
++		return false;
++	ports = skb_header_pointer(skb, frame.offset + sizeof(buf), sizeof(tmp), &tmp);
++	return ports && ntohs(ports->src) == v->sport && ntohs(ports->dst) == v->dport &&
++	       ntohl(ip->saddr.s6_addr32[0]) == v->ipv6_sip0 &&
++	       ntohl(ip->saddr.s6_addr32[1]) == v->ipv6_sip1 &&
++	       ntohl(ip->saddr.s6_addr32[2]) == v->ipv6_sip2 &&
++	       ntohl(ip->saddr.s6_addr32[3]) == v->ipv6_sip3 &&
++	       ntohl(ip->daddr.s6_addr32[0]) == v->ipv6_dip0 &&
++	       ntohl(ip->daddr.s6_addr32[1]) == v->ipv6_dip1 &&
++	       ntohl(ip->daddr.s6_addr32[2]) == v->ipv6_dip2 &&
++	       ntohl(ip->daddr.s6_addr32[3]) == v->ipv6_dip3;
++#else
++	return false;
++#endif
++}
++
+ /* Classify only a header-only TCP packet whose complete headers are readable.
+  * Do not change skb header offsets: later consumers still own those offsets.
+@@ -2708,5 +2755,5 @@
+ 			hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 					    skb_hnat_entry(skb), skb, entry,
+-					    false, &accepted, vif, tx_cookie, routed && !tunnel_prefill);
++					    false, &accepted, vif, tx_cookie, routed && !tunnel_prefill, false);
+ 		}
+ 		return 0;
+@@ -2719,5 +2766,5 @@
+ 		account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      entry, true, &accepted, vif, tx_cookie, routed && !tunnel_prefill);
++						      entry, true, &accepted, vif, tx_cookie, routed && !tunnel_prefill, !tunnel_prefill);
+ 		if ((account_handled && !accepted) ||
+ 		    (!account_handled && hnat_priv->data->per_flow_accounting))
+@@ -2748,5 +2795,5 @@
+ 	account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      entry, false, &accepted, vif, tx_cookie, routed && !tunnel_prefill);
++						      entry, false, &accepted, vif, tx_cookie, routed && !tunnel_prefill, true);
+ 	if (!account_handled) {
+ 		hnat_diag_note(skb, HNAT_DIAG_ACCOUNT_UNAVAILABLE, 0, 0, -1, 0, -1);

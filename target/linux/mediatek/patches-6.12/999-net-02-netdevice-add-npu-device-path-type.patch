@@ -14,18 +14,18 @@ v1: Add L2TP flow offload support for NPU
 
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
-@@ -840,6 +840,8 @@ enum net_device_path_type {
- 	DEV_PATH_DSA,
- 	DEV_PATH_MACVLAN,
+@@ -844,6 +844,8 @@
+ 	DEV_PATH_DSLITE,
+ 	DEV_PATH_6RD,
  	DEV_PATH_MTK_WDMA,
 +	DEV_PATH_L2TP,
 +	DEV_PATH_PPTP,
  };
  
  struct net_device_path {
-@@ -873,9 +875,35 @@ struct net_device_path {
+@@ -876,8 +878,34 @@
+ 			u8 bss;
  			u8 amsdu;
- 			u8 tid;
  		} mtk_wdma;
 +		struct {
 +			u8 h_source[ETH_ALEN];
@@ -53,12 +53,11 @@ v1: Add L2TP flow offload support for NPU
 +		} tunnel;
  	};
  };
- 
-+extern int (*mtk_flow_tnl_offloadable)(const struct net_device_path *path);
 +
++extern int (*mtk_flow_tnl_offloadable)(const struct net_device_path *path);
+ 
  #define NET_DEVICE_PATH_STACK_MAX	5
  #define NET_DEVICE_PATH_VLAN_MAX	2
- 
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -164,6 +164,9 @@

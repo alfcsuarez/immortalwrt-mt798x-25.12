@@ -1,7 +1,6 @@
-diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
---- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2025-08-14 01:19:46.630002351 +0800
-+++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2025-08-14 01:33:45.947002751 +0800
-@@ -1782,6 +1782,10 @@ static void mtk_tx_set_dma_desc_v2(struct
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1972,6 +1972,10 @@
  	}
  
  	data |= TX_DMA_SWC_V2 | QID_BITS_V2(info->qid);
@@ -12,7 +11,7 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  
  	/* Set tport */
  	data |= FIELD_PREP(TX_DMA_TPORT_MASK, info->tport);
-@@ -1792,7 +1796,10 @@ static void mtk_tx_set_dma_desc_v2(struct
+@@ -1985,7 +1989,10 @@
  		if (info->csum)
  			data |= TX_DMA_CHKSUM_V2;
  		if (mtk_is_netsys_v3_or_greater(eth) && netdev_uses_dsa(dev))
@@ -24,7 +23,7 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  	}
  	WRITE_ONCE(desc->txd5, data);
  
-@@ -1829,6 +1836,7 @@ static int mtk_tx_map(struct
+@@ -2132,6 +2139,7 @@
  	txd_info = (struct mtk_tx_dma_desc_info){
  		.gso = gso,
  		.qid = queue,
@@ -32,15 +31,15 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  		.cdrt = 0,
  		.tport = 0,
  		.tops_entry = 0,
-@@ -2215,6 +2223,7 @@ next_frag:
+@@ -2221,6 +2229,7 @@
+ 		frag_size = skb_frag_size(frag);
  		memset(&txd_info, 0, sizeof(struct mtk_tx_dma_desc_info));
  		txd_info.qid = queue;
 +		txd_info.ext_ppe = HNAT_SKB_CB2(skb)->magic == 0x78681415;
  		offset = 0;
  
  		if (mtk_is_netsys_v3_or_greater(eth) &&
- 		    unlikely(skb->inner_protocol == IPPROTO_ESP &&
-@@ -2441,6 +2449,7 @@ static int mtk_poll_rx(struct
+@@ -2831,6 +2840,7 @@
  	dma_addr_t dma_addr = DMA_MAPPING_ERROR;
  	int ppe_idx = 0;
  	u8 tops_crsn = 0;
@@ -48,7 +47,7 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  
  	if (unlikely(!ring))
  		goto rx_done;
-@@ -2471,6 +2480,7 @@
+@@ -2861,11 +2871,19 @@
  				mac = MTK_GMAC3_ID;
  				break;
  			default:
@@ -56,22 +55,20 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  				break;
  			}
  		} else if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628) &&
-@@ -2478,6 +2488,13 @@
+ 			   !(trxd.rxd4 & RX_DMA_SPECIAL_TAG)) {
  			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
- 		}
- 
++		}
++
 +		if ( (mac == 4) || ((FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5)) == HIT_BIND_FORCE_TO_CPU)) 
 +			
 +		{
 +			mac = 1;
 +			sent_ppd = 1;
-+		}
-+
+ 		}
+ 
  		if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
- 			     !eth->netdev[mac]))
- 			goto release_desc;
-@@ -2639,6 +2656,10 @@
- 			hw_lro_flush_stats_update(ring->ring_no, &trxd);
+@@ -3044,6 +3062,10 @@
+ 			mtk_eth_debugfs_hwlro_flush_stats_update(eth, ring->ring_no, &trxd);
  		}
  
 +		if (sent_ppd){
@@ -81,7 +78,7 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  		skb_record_rx_queue(skb, 0);
  		napi_gro_receive(napi, skb);
  
-@@ -5917,7 +5938,8 @@
+@@ -6710,7 +6732,8 @@
  		queue = skb_get_queue_mapping(skb) + 3;
  	else
  		queue = mac->id;
@@ -91,19 +88,9 @@ diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  	if (queue >= dev->num_tx_queues)
  		queue = 0;
  
-diff -u -r a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
---- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h	2025-08-14 01:19:46.647002351 +0800
-+++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h	2025-08-14 01:34:09.087002762 +0800
-@@ -439,7 +439,7 @@
- 
- /* QDMA TX NUM */
- #define QID_BITS_V2(x)		(((x) & 0x3f) << 16)
--#define MTK_QDMA_GMAC2_QID	8
-+#define MTK_QDMA_GMAC2_QID	8
- 
- #define MTK_TX_DMA_BUF_SHIFT	8
- 
-@@ -1484,6 +1484,7 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1550,6 +1550,7 @@
  	u8		vlan:1;
  	u8		first:1;
  	u8		last:1;
