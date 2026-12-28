@@ -9,11 +9,7 @@ include $(INCLUDE_DIR)/kernel.mk
 PKG_NAME:=mt_wifi7
 PKG_RELEASE:=80
 P4REV:=
-PKG_VERSION:=24.10.20261104
-PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-25.12/main/dl
-PKG_SOURCE:=mtk-r4-wifi-f5bd1d7389c8-src.tar.xz
-PKG_HASH:=3afc9471cd5acd18c5dbf232c3842ae18ad197dba70fa8c9ba27f3f6779e6bb5
-PKG_BIN_SOURCE:=mtk-r4-wifi-f5bd1d7389c8-bin.tar.xz
+include $(CURDIR)/../mt-wifi7-source.mk
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)
 PKG_EXTMOD_SUBDIRS:=mt_wifi_ap
 
@@ -307,11 +303,6 @@ PKG_BUILD_PARALLEL:=1
 
 include $(INCLUDE_DIR)/package.mk
 
-define Download/r4-wifi-bin
-  FILE:=$(PKG_BIN_SOURCE)
-  URL:=$(PKG_SOURCE_URL)
-  HASH:=2b6aadce7441cb396f2abc25a803538d924b205ae45ff69b95b89db9861c3533
-endef
 $(eval $(call Download,r4-wifi-bin))
 
 ifeq ($(BE14_IDENTITY),y)
