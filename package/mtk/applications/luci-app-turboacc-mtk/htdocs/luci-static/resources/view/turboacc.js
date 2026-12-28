@@ -3,7 +3,6 @@
 'use strict';
 'require dom';
 'require form';
-'require fs';
 'require poll';
 'require rpc';
 'require uci';
@@ -115,20 +114,7 @@ function getConfigState(features) {
 		fastpath_fc_ipv6: boolValue(uci.get('turboacc', 'config', 'fastpath_fc_ipv6')),
 		fastpath_mh_eth_hnat: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat')),
 		fastpath_mh_eth_hnat_v6: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat_v6')),
-		fastpath_mh_eth_hnat_guest: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat_guest')),
-		fastpath_mh_eth_hnat_macvlan: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat_macvlan')),
-		fastpath_mh_update_nfct: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_update_nfct')),
-		fastpath_mh_eth_hnat_mcast: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat_mcast')),
-		fastpath_mh_eth_hnat_tnl: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat_tnl')),
-		fastpath_mh_dpi_using: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_dpi_using')),
-		fastpath_mh_l4s: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_l4s')),
-		fastpath_mh_xlat: boolValue(uci.get('turboacc', 'config', 'fastpath_mh_xlat')),
 		fastpath_mh_eth_hnat_bind_rate: trimValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat_bind_rate')) || '30',
-		fastpath_mh_dpi_limit: trimValue(uci.get('turboacc', 'config', 'fastpath_mh_dpi_limit')) || '45000',
-		fastpath_ppe_gmac_cpu_port: trimValue(uci.get('turboacc', 'config', 'fastpath_ppe_gmac_cpu_port')) || '0',
-		fastpath_mh_eth_hnat_l2br: trimValue(uci.get('turboacc', 'config', 'fastpath_mh_eth_hnat_l2br')) || '0',
-		fastpath_mh_skip_vid: trimValue(uci.get('turboacc', 'config', 'fastpath_mh_skip_vid')) || '',
-		fastpath_mh_mcast_blist: uci.get('turboacc', 'config', 'fastpath_mh_mcast_blist') || [],
 		fullcone: trimValue(uci.get('turboacc', 'config', 'fullcone')) || getDefaultFullcone(features),
 		tcpcca: trimValue(uci.get('turboacc', 'config', 'tcpcca')) || 'cubic'
 	};
@@ -138,11 +124,11 @@ function getAvailableEngines(features, config) {
 	var engines = [];
 
 	if (isEngineAvailable(features.hasFLOWOFFLOADING, config, 'flow_offloading'))
-		engines.push({ key: 'flow_offloading', label: _('Flow offloading') });
+		engines.push({ key: 'flow_offloading', label: _('Flow Offloading') });
 	if (isEngineAvailable(features.hasFASTCLASSIFIER, config, 'fast_classifier'))
-		engines.push({ key: 'fast_classifier', label: _('Fast classifier') });
+		engines.push({ key: 'fast_classifier', label: _('Fast Classifier') });
 	if (isEngineAvailable(features.hasSHORTCUTFECM, config, 'shortcut_fe_cm'))
-		engines.push({ key: 'shortcut_fe_cm', label: _('SFE connection manager') });
+		engines.push({ key: 'shortcut_fe_cm', label: _('Gestor de conexiones SFE') });
 	if (isEngineAvailable(features.hasMEDIATEKHNAT, config, 'mediatek_hnat'))
 		engines.push({ key: 'mediatek_hnat', label: _('MediaTek HNAT') });
 
@@ -152,15 +138,15 @@ function getAvailableEngines(features, config) {
 function getEngineLabel(value) {
 	switch (normalizeFastpathValue(value)) {
 	case 'flow_offloading':
-		return _('Flow offloading');
+		return _('Flow Offloading');
 	case 'fast_classifier':
-		return _('Fast classifier');
+		return _('Fast Classifier');
 	case 'shortcut_fe_cm':
-		return _('SFE connection manager');
+		return _('Gestor de conexiones SFE');
 	case 'mediatek_hnat':
 		return _('MediaTek HNAT');
 	default:
-		return _('Disabled');
+		return _('Deshabilitado');
 	}
 }
 
@@ -182,15 +168,15 @@ function getEngineShortLabel(value) {
 function getEngineDescription(value) {
 	switch (normalizeFastpathValue(value)) {
 	case 'flow_offloading':
-		return _('Software routing/NAT offloading with broad compatibility, conservative acceleration depth.');
+		return _('Descarga por software; compatible pero menos profunda que HNAT.');
 	case 'fast_classifier':
-		return _('Fast classifier for SFE, suitable when bridge acceleration is needed.');
+		return _('Clasificador rápido para SFE con soporte de aceleración en puente.');
 	case 'shortcut_fe_cm':
-		return _('Lightweight SFE connection manager with narrower platform coverage.');
+		return _('Gestor ligero de conexiones SFE; ruta simple con menor soporte de plataformas.');
 	case 'mediatek_hnat':
-		return _('Primary wired acceleration path for mt798x under 24.10 with real-time PPE binding insight.');
+		return _('Ruta de aceleración cableada para mt798x compatible con 24.10 / 25.12 y telemetría PPE.');
 	default:
-		return _('No primary acceleration engine is currently enabled.');
+		return _('No hay motor principal habilitado.');
 	}
 }
 
@@ -200,11 +186,11 @@ function getRuntimeLabel(token) {
 	switch (token) {
 	case 'Flow Offloading':
 	case 'Flow offloading':
-		return _('Flow offloading');
+		return _('Flow Offloading');
 	case 'Fast classifier':
-		return _('Fast classifier');
+		return _('Fast Classifier');
 	case 'Shortcut-FE CM':
-		return _('SFE connection manager');
+		return _('Gestor de conexiones SFE');
 	case 'MediaTek HWNAT':
 	case 'MediaTek HNAT':
 		return _('MediaTek HNAT');
@@ -213,9 +199,9 @@ function getRuntimeLabel(token) {
 	case 'Boardcom Fullcone':
 		return _('Boardcom_FULLCONE_NAT');
 	case 'Ethernet HNAT Disabled':
-		return _('Ethernet HNAT disabled');
+		return _('HNAT Ethernet desactivado');
 	case 'HNAT Partially Enabled':
-		return _('HNAT Partially Enabled');
+		return _('HNAT habilitado parcialmente');
 	default:
 		return token;
 	}
@@ -247,20 +233,20 @@ function buildStatusMeta(value, emptyDetail, activeDetail) {
 	});
 
 	return {
-		primary: parts.length ? parts[0] : _('Disabled'),
+		primary: parts.length ? parts[0] : _('Deshabilitado'),
 		warnings: parts.length > 1 ? parts.slice(1) : [],
-		detail: parts.length > 1 ? parts.slice(1).join(' \u00b7 ') : (parts.length ? (activeDetail || parts[0]) : (emptyDetail || _('No active acceleration path detected.')))
+		detail: parts.length > 1 ? parts.slice(1).join(' · ') : (parts.length ? (activeDetail || parts[0]) : (emptyDetail || _('No se detectó ninguna ruta de aceleración activa.')))
 	};
 }
 
 function getFullconeConfigLabel(value) {
 	switch (trimValue(value)) {
 	case '1':
-		return _('XT_FULLCONE_NAT (better compatibility)');
+		return _('XT_FULLCONE_NAT (mejor compatibilidad)');
 	case '2':
-		return _('Boardcom_FULLCONE_NAT (legacy compatibility)');
+		return _('Boardcom_FULLCONE_NAT (compatibilidad clásica)');
 	default:
-		return _('Disabled');
+		return _('Deshabilitado');
 	}
 }
 
@@ -268,17 +254,17 @@ function getIPv6ModeText(config, features) {
 	var fastpath = normalizeFastpathValue(config.fastpath);
 
 	if (!features.hasIPV6)
-		return _('Unavailable');
+		return _('No disponible');
 
 	switch (fastpath) {
 	case 'fast_classifier':
-		return config.fastpath_fc_ipv6 ? _('Enabled') : _('Disabled');
+		return config.fastpath_fc_ipv6 ? _('Habilitado') : _('Deshabilitado');
 	case 'mediatek_hnat':
-		return (config.fastpath_mh_eth_hnat && config.fastpath_mh_eth_hnat_v6) ? _('Enabled') : _('Disabled');
+		return (config.fastpath_mh_eth_hnat && config.fastpath_mh_eth_hnat_v6) ? _('Habilitado') : _('Deshabilitado');
 	case 'disabled':
-		return _('Disabled');
+		return _('Deshabilitado');
 	default:
-		return _('Follow main path');
+		return _('Según ruta principal');
 	}
 }
 
@@ -286,17 +272,17 @@ function getIPv6ModeDetail(config, features) {
 	var fastpath = normalizeFastpathValue(config.fastpath);
 
 	if (!features.hasIPV6)
-		return _('IPv6 acceleration not available on this platform.');
+		return _('La plataforma no expone aceleración IPv6.');
 
 	switch (fastpath) {
 	case 'fast_classifier':
-		return config.fastpath_fc_ipv6 ? _('Fast classifier has IPv6 acceleration enabled.') : _('Fast classifier can enable IPv6 acceleration independently.');
+		return config.fastpath_fc_ipv6 ? _('Fast classifier tiene activada la aceleración IPv6.') : _('Fast classifier permite activar aceleración IPv6 por separado.');
 	case 'mediatek_hnat':
-		return config.fastpath_mh_eth_hnat_v6 ? _('Wired IPv6 sessions can enter the HNAT path.') : _('Currently accelerating IPv4 only, IPv6 goes through the regular stack.');
+		return config.fastpath_mh_eth_hnat_v6 ? _('Las sesiones IPv6 cableadas pueden entrar en HNAT.') : _('Actualmente solo acelera IPv4; IPv6 usa la pila estándar.');
 	case 'disabled':
-		return _('No independent IPv6 acceleration when the main path is disabled.');
+		return _('Con la ruta principal apagada no habrá aceleración IPv6.');
 	default:
-		return _('The current engine does not have a separate IPv6 toggle.');
+		return _('Este motor no tiene interruptor IPv6 independiente.');
 	}
 }
 
@@ -517,17 +503,17 @@ function renderEngineCard(engine, configKey, runtimeKey) {
 	var tone = 'is-neutral';
 
 	if (engine.key === configKey) {
-		chips.push(renderChip(_('Current config'), 'is-info'));
+		chips.push(renderChip(_('Configuración actual'), 'is-info'));
 		tone = 'is-selected';
 	}
 
 	if (engine.key === runtimeKey) {
-		chips.push(renderChip(_('Active in runtime'), 'is-ok'));
+		chips.push(renderChip(_('Activo en kernel'), 'is-ok'));
 		tone = 'is-live';
 	}
 
 	if (!chips.length)
-		chips.push(renderChip(_('Switchable'), 'is-muted'));
+		chips.push(renderChip(_('Conmutable'), 'is-muted'));
 
 	return E('div', { 'class': 'ta-engine-card ' + tone }, [
 		E('div', { 'class': 'ta-engine-top' }, [
@@ -547,8 +533,8 @@ function renderPPEPanel(ppe) {
 
 	return E('div', { 'class': 'ta-panel ta-ppe-panel' }, [
 		E('div', { 'class': 'ta-panel-head' }, [
-			E('div', { 'class': 'ta-panel-title' }, _('PPE details')),
-			E('div', { 'class': 'ta-panel-subtitle' }, _('Bound sessions per PPE lane.'))
+			E('div', { 'class': 'ta-panel-title' }, _('Detalle PPE')), 
+			E('div', { 'class': 'ta-panel-subtitle' }, _('Conexiones enlazadas (BIND) en los canales PPE.'))
 		]),
 		E('div', { 'class': 'ta-progress-list' }, rows.map(function(card) {
 			var width = card.bound > 0 && card.all > 0 ? Math.max(card.percent, 1) : 0;
@@ -571,7 +557,7 @@ function renderPPEPanel(ppe) {
 }
 
 function renderFeatureTag(flag, label) {
-	return renderChip((label ? label + ' \u00b7 ' : '') + (flag ? _('Available') : _('Unavailable')), flag ? 'is-ok' : 'is-muted');
+	return renderChip((label ? label + ' · ' : '') + (flag ? _('Disponible') : _('No disponible')), flag ? 'is-ok' : 'is-muted');
 }
 
 function getHealthState(state) {
@@ -582,70 +568,70 @@ function getHealthState(state) {
 	var configuredKey = normalizeFastpathValue(config.fastpath);
 	var runtimeType = trimValue(service[0] && service[0].type);
 	var runtimeKey = getRuntimeEngineKey(runtimeType);
-	var runtimeMeta = buildStatusMeta(runtimeType, _('No active acceleration path detected.'), _('Primary acceleration path reported by the kernel.'));
-	var fullconeMeta = buildStatusMeta(service[1] && service[1].type, _('Disabled'));
+	var runtimeMeta = buildStatusMeta(runtimeType, _('No se detectó ninguna ruta de aceleración activa.'), _('Ruta principal devuelta por el kernel.'));
+	var fullconeMeta = buildStatusMeta(service[1] && service[1].type, _('Deshabilitado'));
 	var tcpccaLabel = trimValue(service[2] && service[2].type) || String(config.tcpcca || '').toUpperCase() || '--';
 	var notes = [];
 	var pills = [];
 	var level = 'is-idle';
-	var headline = _('Disabled');
+	var headline = _('Deshabilitado');
 	var headlineTone = 'is-disabled';
-	var summary = _('No active data path detected on this page.');
+	var summary = _('No se detectó ninguna ruta de datos activa.');
 	var aligned = configuredKey === runtimeKey || (configuredKey === 'disabled' && runtimeKey === 'disabled');
 
 	if (configuredKey === 'disabled' && runtimeKey === 'disabled') {
 		level = 'is-idle';
-		headline = _('Disabled');
+		headline = _('Deshabilitado');
 		headlineTone = 'is-disabled';
-		summary = _('No primary acceleration engine is currently enabled.');
+		summary = _('No hay motor principal habilitado.');
 	}
 	else if (configuredKey === 'disabled' && runtimeKey !== 'disabled') {
 		level = 'is-attention';
-		headline = _('Enabled');
+		headline = _('Habilitado');
 		headlineTone = 'is-enabled';
-		summary = _('The runtime path is still active, but the current config is set to disabled.');
+		summary = _('La ruta sigue activa en el kernel aunque la configuración esté deshabilitada.');
 	}
 	else if (configuredKey !== 'disabled' && runtimeKey === configuredKey) {
 		level = 'is-healthy';
-		headline = _('Enabled');
+		headline = _('Habilitado');
 		headlineTone = 'is-enabled';
-		summary = _('Config matches the runtime path.');
+		summary = _('La configuración coincide con la ruta activa.');
 	}
 	else if (configuredKey !== 'disabled' && runtimeKey !== 'disabled') {
 		level = 'is-attention';
-		headline = _('Enabled');
+		headline = _('Habilitado');
 		headlineTone = 'is-enabled';
-		summary = _('Runtime path does not match config.');
+		summary = _('La ruta activa no coincide con la configuración.');
 	}
 	else {
 		level = 'is-warning';
-		headline = _('Disabled');
+		headline = _('Deshabilitado');
 		headlineTone = 'is-disabled';
-		summary = _('Configured but no active path detected.');
+		summary = _('Configurado, pero no se detecta ninguna ruta activa.');
 	}
 
-	pills.push(renderChip(_('Config') + ' \u00b7 ' + getEngineLabel(configuredKey), 'is-info'));
-	pills.push(renderChip(_('Runtime') + ' \u00b7 ' + runtimeMeta.primary, runtimeKey === 'disabled' ? 'is-muted' : 'is-ok'));
+	pills.push(renderChip(_('Configuración') + ' · ' + getEngineLabel(configuredKey), 'is-info'));
+	pills.push(renderChip(_('En vivo') + ' · ' + runtimeMeta.primary, runtimeKey === 'disabled' ? 'is-muted' : 'is-ok'));
 	if (configuredKey === 'mediatek_hnat' && ppe.totalAll != null)
-		pills.push(renderChip(_('PPE') + ' \u00b7 ' + formatSessions(ppe.totalBound, ppe.totalAll), 'is-info'));
+		pills.push(renderChip(_('PPE') + ' · ' + formatSessions(ppe.totalBound, ppe.totalAll), 'is-info'));
 
 	if (!aligned && configuredKey !== 'disabled')
-		notes.push(_('Selected ') + getEngineLabel(configuredKey) + _(', but the runtime kernel shows ') + runtimeMeta.primary + _('.'));
+		notes.push(_('Seleccionado: ') + getEngineLabel(configuredKey) + _(', pero el kernel aún muestra ') + runtimeMeta.primary + _('。'));
 
 	if (runtimeMeta.warnings.length)
-		notes.push(_('Runtime warnings: ') + runtimeMeta.warnings.join(' \u00b7 '));
+		notes.push(_('Avisos en ejecución: ') + runtimeMeta.warnings.join(' · '));
 
 	if (configuredKey === 'mediatek_hnat' && !config.fastpath_mh_eth_hnat)
-		notes.push(_('MediaTek HNAT selected, but "Enable ethernet HNAT" is not enabled.'));
+		notes.push(_('MediaTek HNAT seleccionado, pero «Habilitar HNAT cableado» está apagado.'));
 
 	if (configuredKey === 'mediatek_hnat' && config.fastpath_mh_eth_hnat && features.hasIPV6 && !config.fastpath_mh_eth_hnat_v6)
-		notes.push(_('IPv6 not currently on HNAT path, enable if pure IPv6 scenarios require it.'));
+		notes.push(_('IPv6 no entra actualmente en HNAT; actívalo solo si usas IPv6 puro.'));
 
 	if (configuredKey === 'fast_classifier' && config.fastpath_fc_br)
-		notes.push(_('Bridge acceleration enabled; review this if bridge-mode VPN has issues.'));
+		notes.push(_('Aceleración de puente activada; revisa esto si una VPN en puente falla.'));
 
 	if (configuredKey === 'mediatek_hnat' && ppe.totalAll != null)
-		notes.push(_('Current PPE capacity: ') + formatSessions(ppe.totalBound, ppe.totalAll));
+		notes.push(_('Capacidad total PPE: ') + formatSessions(ppe.totalBound, ppe.totalAll));
 
 	return {
 		level: level,
@@ -680,14 +666,14 @@ function renderHero(state, health) {
 				E('span', { 'class': 'ta-hero-badge-dot' })
 			]),
 			E('div', { 'class': 'ta-hero-copy' }, [
-				E('div', { 'class': 'ta-hero-kicker' }, _('TurboACC Console')),
+				E('div', { 'class': 'ta-hero-kicker' }, _('Panel TurboACC')),
 				E('div', { 'class': 'ta-hero-title ' + health.headlineTone }, health.headline),
 				E('div', { 'class': 'ta-hero-summary' }, health.summary)
 			])
 		]),
 		E('div', { 'class': 'ta-hero-side' }, compactChildren([
-			renderSectionPill(_('Real-time path'), health.runtimeMeta.primary, health.runtimeKey === 'disabled' ? 'is-muted' : 'is-good'),
-			renderSectionPill(hnatProfile ? _('PPE sessions') : _('Current config'), summaryValue, hnatProfile ? 'is-accent' : 'is-info')
+			renderSectionPill(_('Ruta en vivo'), health.runtimeMeta.primary, health.runtimeKey === 'disabled' ? 'is-muted' : 'is-good'),
+			renderSectionPill(hnatProfile ? _('Conexiones PPE') : _('Configuración actual'), summaryValue, hnatProfile ? 'is-accent' : 'is-info')
 		]))
 	]);
 }
@@ -697,11 +683,11 @@ function renderStatusStrip(state, health) {
 	var config = state.config || {};
 	var ipv6Text = getIPv6ModeText(config, features);
 	var fullconeEnabled = trimValue(config.fullcone) !== '0';
-	var ipv6Enabled = ipv6Text !== _('Disabled') && ipv6Text !== _('Unavailable');
+	var ipv6Enabled = ipv6Text !== _('Deshabilitado') && ipv6Text !== _('No disponible');
 
 	return E('div', { 'class': 'ta-status-strip' }, [
 		E('div', { 'class': 'ta-status-item' }, [
-			E('span', {}, _('Config')),
+			E('span', {}, _('Configuración')),
 			renderStatusStrong(getEngineLabel(config.fastpath), normalizeFastpathValue(config.fastpath) !== 'disabled')
 		]),
 		E('div', { 'class': 'ta-status-item' }, [
@@ -730,21 +716,21 @@ function renderSummaryGrid(state, health) {
 		? formatSessions(ppe.totalBound, ppe.totalAll)
 		: String(engineCount);
 	var sessionDetail = normalizeFastpathValue(config.fastpath) === 'mediatek_hnat'
-		? (_('PPE lanes') + ': ' + displayValue(ppe.count) + ' \u00b7 ' + _('Bind threshold') + ': ' + config.fastpath_mh_eth_hnat_bind_rate + ' pps')
-		: (_('Switchable engines available') + ': ' + String(engineCount));
+		? (_('Canales PPE') + ': ' + displayValue(ppe.count) + ' · ' + _('Umbral de enlace') + ': ' + config.fastpath_mh_eth_hnat_bind_rate + ' pps')
+		: (_('Motores principales disponibles') + ': ' + String(engineCount));
 
 	return E('div', { 'class': 'ta-summary-grid' }, [
-		renderStatCard(_('Config profile'), getEngineLabel(config.fastpath), getEngineDescription(config.fastpath), 'is-primary', [
-			renderChip(config.fastpath === 'disabled' ? _('Not enabled') : _('Selected'), config.fastpath === 'disabled' ? 'is-muted' : 'is-info')
+		renderStatCard(_('Perfil'), getEngineLabel(config.fastpath), getEngineDescription(config.fastpath), 'is-primary', [
+			renderChip(config.fastpath === 'disabled' ? _('Deshabilitado') : _('Seleccionado'), config.fastpath === 'disabled' ? 'is-muted' : 'is-info')
 		]),
-		renderStatCard(_('Real-time path'), health.runtimeMeta.primary, health.runtimeMeta.detail, 'is-good', health.runtimeMeta.warnings.map(function(tag) {
+		renderStatCard(_('Ruta en vivo'), health.runtimeMeta.primary, health.runtimeMeta.detail, 'is-good', health.runtimeMeta.warnings.map(function(tag) {
 			return renderChip(tag, 'is-warning');
 		})),
-		renderStatCard(_('NAT / TCP policy'), getFullconeConfigLabel(config.fullcone), _('TCP CCA') + ' \u00b7 ' + health.tcpccaLabel, 'is-warning', [
-			renderChip(_('IPv6') + ' \u00b7 ' + ipv6Text, ipv6Text === _('Enabled') ? 'is-ok' : 'is-muted')
+		renderStatCard(_('Política NAT / TCP'), getFullconeConfigLabel(config.fullcone), _('TCP CCA') + ' · ' + health.tcpccaLabel, 'is-warning', [
+			renderChip(_('IPv6') + ' · ' + ipv6Text, ipv6Text === _('Habilitado') ? 'is-ok' : 'is-muted')
 		]),
-		renderStatCard(normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? _('PPE sessions') : _('Engine pool'), sessionValue, sessionDetail, 'is-accent', [
-			renderChip(_('Live telemetry'), 'is-info')
+		renderStatCard(normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? _('Sesiones PPE') : _('Motores disponibles'), sessionValue, sessionDetail, 'is-accent', [
+			renderChip(_('Telemetría en vivo'), 'is-info')
 		])
 	]);
 }
@@ -757,43 +743,43 @@ function renderFocusGrid(state, health) {
 
 	return E('div', { 'class': 'ta-focus-grid' }, [
 		renderInsightCard(
-			_('Wired data path'),
-			hnatEnabled ? (config.fastpath_mh_eth_hnat ? _('Allowed') : _('Pending')) : health.runtimeMeta.primary,
-			hnatEnabled ? _('MediaTek HNAT is the primary path to verify on mt798x 24.10.') : _('The current primary path determines most routing/NAT forwarding behavior.'),
+			_('Ruta de datos cableada'),
+			hnatEnabled ? (config.fastpath_mh_eth_hnat ? _('Permitido') : _('Pendiente')) : health.runtimeMeta.primary,
+			hnatEnabled ? _('MediaTek HNAT es la ruta principal recomendada en mt798x.') : _('La ruta principal determina el reenvío de enrutamiento y NAT.'),
 			'is-primary',
 			[
-				[ _('Runtime engine'), health.runtimeMeta.primary ],
-				[ _('Bridge acceleration'), config.fastpath_fc_br ? _('Enabled') : _('Not enabled') ],
-				[ _('Ethernet HNAT'), hnatEnabled ? (config.fastpath_mh_eth_hnat ? _('Enabled') : _('Not enabled')) : null ]
+				[ _('Motor activo'), health.runtimeMeta.primary ],
+				[ _('Aceleración de puente'), config.fastpath_fc_br ? _('Habilitado') : _('Deshabilitado') ],
+				[ _('HNAT cableado'), hnatEnabled ? (config.fastpath_mh_eth_hnat ? _('Habilitado') : _('Deshabilitado')) : null ]
 			],
 			[
-				renderChip(hnatEnabled ? _('Priority check') : _('Switch on demand'), 'is-info')
+				renderChip(hnatEnabled ? _('Comprobación prioritaria') : _('Según necesidad'), 'is-info')
 			]
 		),
 		renderInsightCard(
-			_('Gaming & NAT behavior'),
+			_('Juegos y comportamiento NAT'),
 			getFullconeConfigLabel(config.fullcone),
-			_('Full cone NAT primarily affects multiplayer and port mapping, not the data path itself.'),
+			_('Full Cone NAT mejora el juego en línea y mapeo de puertos.'),
 			'is-warning',
 			[
-				[ _('Runtime feedback'), health.fullconeMeta.primary ],
-				[ _('Risk note'), trimValue(config.fullcone) === '0' ? _('Multiplayer scenarios rely more on manual mapping') : _('Better suited for game consoles and P2P scenarios') ]
+				[ _('Estado en tiempo real'), health.fullconeMeta.primary ],
+				[ _('Advertencia'), trimValue(config.fullcone) === '0' ? _('El juego en línea depende del mapeo manual o UPnP') : _('Recomendado para consolas y P2P') ]
 			],
 			[
-				renderChip(_('Experience'), 'is-warning')
+				renderChip(_('Experiencia'), 'is-warning')
 			]
 		),
 		renderInsightCard(
-			_('IPv6 & advanced tuning'),
+			_('IPv6 y ajuste avanzado'),
 			getIPv6ModeText(config, features),
 			getIPv6ModeDetail(config, features),
 			'is-accent',
 			[
-				[ _('Bind threshold'), hnatEnabled && config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ],
-				[ _('PPE overview'), hnatEnabled ? formatSessions(ppe.totalBound, ppe.totalAll) : null ]
+				[ _('Umbral de enlace'), hnatEnabled && config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ],
+				[ _('Resumen PPE'), hnatEnabled ? formatSessions(ppe.totalBound, ppe.totalAll) : null ]
 			],
 			[
-				renderChip(_('Advanced'), 'is-muted')
+				renderChip(_('Opciones avanzadas'), 'is-muted')
 			]
 		)
 	]);
@@ -807,8 +793,8 @@ function renderEngineRail(state, health) {
 
 	return E('div', { 'class': 'ta-panel' }, [
 		E('div', { 'class': 'ta-panel-head' }, [
-			E('div', { 'class': 'ta-panel-title' }, _('Path candidates')),
-			E('div', { 'class': 'ta-panel-subtitle' }, _('Display "Current config" and "Active in runtime" side by side to avoid misjudging real state from config alone.'))
+			E('div', { 'class': 'ta-panel-title' }, _('Rutas candidatas')), 
+			E('div', { 'class': 'ta-panel-subtitle' }, _('Compara la configuración guardada con el estado real del kernel.'))
 		]),
 		E('div', { 'class': 'ta-engine-grid' }, availableEngines.map(function(engine) {
 			return renderEngineCard(engine, health.configuredKey, health.runtimeKey);
@@ -824,40 +810,40 @@ function renderTelemetryGrid(state, health) {
 	return E('div', { 'class': 'ta-telemetry-grid' }, compactChildren([
 		E('div', { 'class': 'ta-panel' }, [
 			E('div', { 'class': 'ta-panel-head' }, [
-				E('div', { 'class': 'ta-panel-title' }, _('Live telemetry')),
-				E('div', { 'class': 'ta-panel-subtitle' }, _('This reads actual kernel and rpcd responses, not just form config.'))
+				E('div', { 'class': 'ta-panel-title' }, _('Telemetría en vivo')), 
+				E('div', { 'class': 'ta-panel-subtitle' }, _('Muestra el estado real devuelto por el kernel y rpcd.'))
 			]),
 			renderInfoGrid([
-				[ _('Primary acceleration engine'), health.runtimeMeta.primary ],
-				[ _('Runtime warnings'), health.runtimeMeta.warnings.length ? E('div', { 'class': 'ta-chip-list' }, health.runtimeMeta.warnings.map(function(tag) {
+				[ _('Motor principal de aceleración'), health.runtimeMeta.primary ],
+				[ _('Avisos en ejecución'), health.runtimeMeta.warnings.length ? E('div', { 'class': 'ta-chip-list' }, health.runtimeMeta.warnings.map(function(tag) {
 					return renderChip(tag, 'is-warning');
-				})) : renderChip(_('None'), 'is-ok') ],
-				[ _('Full cone NAT'), health.fullconeMeta.primary ],
+				})) : renderChip(_('Ninguno'), 'is-ok') ],
+				[ _('Full Cone NAT'), health.fullconeMeta.primary ],
 				[ _('TCP CCA'), health.tcpccaLabel ],
-				[ _('IPv6 acceleration'), getIPv6ModeText(config, features) ],
-				[ _('PPE lane count'), normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? displayValue(ppe.count) : null ],
-				[ _('Bound sessions'), normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? formatSessions(ppe.totalBound, ppe.totalAll) : null ]
+				[ _('Aceleración IPv6'), getIPv6ModeText(config, features) ],
+				[ _('Canales PPE'), normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? displayValue(ppe.count) : null ],
+				[ _('Sesiones enlazadas (BIND)'), normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? formatSessions(ppe.totalBound, ppe.totalAll) : null ]
 			])
 		]),
 		E('div', { 'class': 'ta-side-stack' }, compactChildren([
-			renderChecklist(_('Current assessment'), health.notes.slice(0, 4), health.level),
+			renderChecklist(_('Diagnóstico actual'), health.notes.slice(0, 4), health.level),
 			E('div', { 'class': 'ta-note-card is-neutral' }, [
-				E('div', { 'class': 'ta-note-title' }, _('Capability matrix')),
+				E('div', { 'class': 'ta-note-title' }, _('Matriz de capacidades')), 
 				E('div', { 'class': 'ta-capability-grid' }, [
-					renderFeatureTag(features.hasFLOWOFFLOADING, _('Flow offloading')),
-					renderFeatureTag(features.hasFASTCLASSIFIER, _('Fast classifier')),
+					renderFeatureTag(features.hasFLOWOFFLOADING, _('Flow Offloading')),
+					renderFeatureTag(features.hasFASTCLASSIFIER, _('Fast Classifier')),
 					renderFeatureTag(features.hasSHORTCUTFECM, _('SFE')),
 					renderFeatureTag(features.hasMEDIATEKHNAT, _('HNAT')),
 					renderFeatureTag(features.hasXTFULLCONENAT, _('FullCone')),
 					renderFeatureTag(features.hasIPV6, _('IPv6'))
 				]),
 				renderInfoGrid([
-					[ _('Flow offloading'), renderFeatureTag(features.hasFLOWOFFLOADING) ],
-					[ _('Fast classifier'), renderFeatureTag(features.hasFASTCLASSIFIER) ],
-					[ _('SFE connection manager'), renderFeatureTag(features.hasSHORTCUTFECM) ],
+					[ _('Flow Offloading'), renderFeatureTag(features.hasFLOWOFFLOADING) ],
+					[ _('Fast Classifier'), renderFeatureTag(features.hasFASTCLASSIFIER) ],
+					[ _('Gestor de conexiones SFE'), renderFeatureTag(features.hasSHORTCUTFECM) ],
 					[ _('MediaTek HNAT'), renderFeatureTag(features.hasMEDIATEKHNAT) ],
 					[ _('XT_FULLCONE_NAT'), renderFeatureTag(features.hasXTFULLCONENAT) ],
-					[ _('Kernel IPv6 stack'), renderFeatureTag(features.hasIPV6) ]
+					[ _('Pila IPv6 del kernel'), renderFeatureTag(features.hasIPV6) ]
 				])
 			])
 		]))
@@ -869,16 +855,16 @@ function renderCompactHero(state, health) {
 	var ppe = state.ppe || {};
 	var hnatProfile = normalizeFastpathValue(config.fastpath) === 'mediatek_hnat';
 	var chips = compactChildren([
-		renderChip(_('Config') + ' \u00b7 ' + getEngineLabel(config.fastpath), 'is-info'),
-		renderChip(_('Runtime') + ' \u00b7 ' + health.runtimeMeta.primary, health.runtimeKey === 'disabled' ? 'is-muted' : 'is-ok'),
-		renderChip(_('TCP') + ' \u00b7 ' + health.tcpccaLabel, 'is-info'),
-		hnatProfile ? renderChip(_('PPE') + ' \u00b7 ' + formatSessions(ppe.totalBound, ppe.totalAll), 'is-info') : null
+		renderChip(_('Configuración') + ' · ' + getEngineLabel(config.fastpath), 'is-info'),
+		renderChip(_('En vivo') + ' · ' + health.runtimeMeta.primary, health.runtimeKey === 'disabled' ? 'is-muted' : 'is-ok'),
+		renderChip(_('TCP') + ' · ' + health.tcpccaLabel, 'is-info'),
+		hnatProfile ? renderChip(_('PPE') + ' · ' + formatSessions(ppe.totalBound, ppe.totalAll), 'is-info') : null
 	]);
 
 	return E('div', { 'class': 'ta-panel ta-compact-hero ' + health.level }, compactChildren([
 		E('div', { 'class': 'ta-compact-hero-top' }, [
 			E('div', { 'class': 'ta-compact-hero-copy' }, [
-				E('div', { 'class': 'ta-compact-kicker' }, _('TurboACC Console')),
+				E('div', { 'class': 'ta-compact-kicker' }, _('Panel TurboACC')),
 				E('div', { 'class': 'ta-compact-headline' }, health.headline),
 				E('div', { 'class': 'ta-compact-summary' }, health.summary)
 			]),
@@ -893,30 +879,30 @@ function renderCompactOverviewLegacy(state, health) {
 	var config = state.config || {};
 	var ppe = state.ppe || {};
 	var rows = [
-		[ _('Primary acceleration engine'), getEngineLabel(config.fastpath) ],
-		[ _('Real-time path'), health.runtimeMeta.primary ],
-		[ _('Full cone NAT'), health.fullconeMeta.primary ],
+		[ _('Motor principal de aceleración'), getEngineLabel(config.fastpath) ],
+		[ _('Ruta en vivo'), health.runtimeMeta.primary ],
+		[ _('Full Cone NAT'), health.fullconeMeta.primary ],
 		[ _('TCP CCA'), health.tcpccaLabel ],
 		[ _('IPv6'), getIPv6ModeText(config, features) ]
 	];
 
 	if (normalizeFastpathValue(config.fastpath) === 'mediatek_hnat') {
 		rows.push(
-			[ _('PPE lane count'), displayValue(ppe.count) ],
-			[ _('PPE sessions'), formatSessions(ppe.totalBound, ppe.totalAll) ],
-			[ _('Bind threshold'), config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ]
+			[ _('Canales PPE'), displayValue(ppe.count) ],
+			[ _('Conexiones PPE'), formatSessions(ppe.totalBound, ppe.totalAll) ],
+			[ _('Umbral de enlace'), config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ]
 		);
 	}
 
 	return E('div', { 'class': 'ta-compact-grid' }, compactChildren([
 		E('div', { 'class': 'ta-panel' }, [
 			E('div', { 'class': 'ta-panel-head' }, [
-				E('div', { 'class': 'ta-panel-title' }, _('Runtime status')),
-				E('div', { 'class': 'ta-panel-subtitle' }, _('Keeping only the most commonly used runtime status and live info.'))
+				E('div', { 'class': 'ta-panel-title' }, _('Estado de ejecución')),
+				E('div', { 'class': 'ta-panel-subtitle' }, _('Solo el estado de ejecución e información en tiempo real más útil.'))
 			]),
 			renderInfoGrid(rows)
 		]),
-		renderChecklist(_('Notes'), health.notes.slice(0, 3), health.level)
+		renderChecklist(_('Aviso'), health.notes.slice(0, 3), health.level)
 	]));
 }
 
@@ -934,19 +920,19 @@ function renderCompactOverview(state, health) {
 		? health.runtimeMeta.warnings.map(function(tag) {
 			return renderChip(tag, 'is-warning');
 		})
-		: [ renderChip(_('Status OK'), 'is-ok') ];
+		: [ renderChip(_('Estado correcto'), 'is-ok') ];
 	var metricCards = [
 		renderStatCard(
-			_('Overall status'),
+			_('Estado general'),
 			health.headline,
 			health.summary,
 			statusTone,
 			[
-				renderChip(_('Config') + ' \u00b7 ' + getEngineLabel(config.fastpath), 'is-info')
+				renderChip(_('Configuración') + ' canales ' + getEngineLabel(config.fastpath), 'is-info')
 			]
 		),
 		renderStatCard(
-			_('Real-time path'),
+			_('Ruta en vivo'),
 			health.runtimeMeta.primary,
 			health.runtimeMeta.detail,
 			health.runtimeKey === 'disabled' ? 'is-accent' : 'is-good',
@@ -955,50 +941,50 @@ function renderCompactOverview(state, health) {
 		renderStatCard(
 			_('NAT / TCP'),
 			getFullconeConfigLabel(config.fullcone),
-			_('TCP CCA') + ' \u00b7 ' + health.tcpccaLabel,
+			_('TCP CCA') + ' canales ' + health.tcpccaLabel,
 			'is-warning',
 			[
-				renderChip(_('IPv6') + ' \u00b7 ' + ipv6Text, ipv6Text === _('Enabled') ? 'is-ok' : 'is-muted')
+				renderChip(_('IPv6') + ' canales ' + ipv6Text, ipv6Text === _('Habilitado') ? 'is-ok' : 'is-muted')
 			]
 		)
 	];
 	var rows = [
-		[ _('Primary acceleration engine'), getEngineLabel(config.fastpath) ],
-		[ _('Real-time path'), health.runtimeMeta.primary ],
-		[ _('Runtime warnings'), health.runtimeMeta.warnings.length ? health.runtimeMeta.warnings.join(' / ') : _('None') ],
-		[ _('Full cone NAT'), health.fullconeMeta.primary ],
+		[ _('Motor principal de aceleración'), getEngineLabel(config.fastpath) ],
+		[ _('Ruta en vivo'), health.runtimeMeta.primary ],
+		[ _('Avisos en ejecución'), health.runtimeMeta.warnings.length ? health.runtimeMeta.warnings.join(' / ') : _('Ninguno') ],
+		[ _('Full Cone NAT'), health.fullconeMeta.primary ],
 		[ _('TCP CCA'), health.tcpccaLabel ],
 		[ _('IPv6'), ipv6Text ]
 	];
 
 	if (normalizeFastpathValue(config.fastpath) === 'mediatek_hnat') {
 		metricCards.push(renderStatCard(
-			_('PPE sessions'),
+			_('Conexiones PPE'),
 			formatSessions(ppe.totalBound, ppe.totalAll),
-			_('Lanes') + ' \u00b7 ' + displayValue(ppe.count) + ' \u00b7 ' + _('Threshold') + ' \u00b7 ' +
+			_('Canal') + ' canales ' + displayValue(ppe.count) + ' canales ' + _('Umbral') + ' canales ' +
 				(config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : '--'),
 			'is-accent',
 			[
 				renderChip(
-					config.fastpath_mh_eth_hnat ? _('Ethernet HNAT enabled') : _('Ethernet HNAT not enabled'),
+					config.fastpath_mh_eth_hnat ? _('HNAT cableado habilitado') : _('HNAT cableado deshabilitado'),
 					config.fastpath_mh_eth_hnat ? 'is-ok' : 'is-muted'
 				)
 			]
 		));
 		rows.push(
-			[ _('PPE lane count'), displayValue(ppe.count) ],
-			[ _('PPE sessions'), formatSessions(ppe.totalBound, ppe.totalAll) ],
-			[ _('Bind threshold'), config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ]
+			[ _('Canales PPE'), displayValue(ppe.count) ],
+			[ _('Conexiones PPE'), formatSessions(ppe.totalBound, ppe.totalAll) ],
+			[ _('Umbral de enlace'), config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ]
 		);
 	}
 	else {
 		metricCards.push(renderStatCard(
-			_('Current config'),
+			_('Configuración actual'),
 			getEngineLabel(config.fastpath),
 			getEngineDescription(config.fastpath),
 			'is-primary',
 			[
-				renderChip(_('Main path'), 'is-info')
+				renderChip(_('Ruta principal'), 'is-info')
 			]
 		));
 	}
@@ -1006,15 +992,15 @@ function renderCompactOverview(state, health) {
 	return E('div', { 'class': 'ta-compact-grid' }, [
 		E('div', { 'class': 'ta-panel ta-compact-status-panel' }, [
 			E('div', { 'class': 'ta-panel-head' }, [
-				E('div', { 'class': 'ta-panel-title' }, _('Runtime status')),
-				E('div', { 'class': 'ta-panel-subtitle' }, _('Splitting config, runtime path, and key policies makes troubleshooting more direct.'))
+				E('div', { 'class': 'ta-panel-title' }, _('Estado de ejecución')),
+				E('div', { 'class': 'ta-panel-subtitle' }, _('Separa configuración, ruta activa y políticas para facilitar el diagnóstico.'))
 			]),
 			E('div', { 'class': 'ta-summary-grid ta-compact-summary-grid' }, metricCards)
 		]),
 		E('div', { 'class': 'ta-panel ta-compact-detail-panel' }, [
 			E('div', { 'class': 'ta-panel-head' }, [
-				E('div', { 'class': 'ta-panel-title' }, _('Runtime details')),
-				E('div', { 'class': 'ta-panel-subtitle' }, _('Keeping commonly used runtime details to avoid information overload.'))
+				E('div', { 'class': 'ta-panel-title' }, _('Detalles de ejecución')),
+				E('div', { 'class': 'ta-panel-subtitle' }, _('Muestra solo el detalle en tiempo real más útil para facilitar el diagnóstico.'))
 			]),
 			renderInfoGrid(rows)
 		])
@@ -1032,68 +1018,74 @@ function renderOverviewContent(state) {
 }
 
 function buildForm(features, config) {
-	var m = new form.Map('turboacc', _('TurboACC Configuration'),
-		_('Only commonly used options are shown; save & apply after changes.'));
+	var m = new form.Map('turboacc', _('Configuración de TurboACC'),
+		_('Solo opciones esenciales; guarda y aplica tras cambiar.'));
 	var s = m.section(form.NamedSection, 'config', 'turboacc');
 	var o;
 	var tcpccaOptions = parseTokenList(features.hasTCPCCA);
-	var showFlowOffloading = true;
-	var showFastClassifier = true;
-	var showShortcutFeCm = true;
+	var showFlowOffloading = features.hasFLOWOFFLOADING === true || config.fastpath === 'flow_offloading';
+	var showFastClassifier = features.hasFASTCLASSIFIER === true || config.fastpath === 'fast_classifier';
+	var showShortcutFeCm = features.hasSHORTCUTFECM === true || config.fastpath === 'shortcut_fe_cm';
 	var showMediatekHnat = true;
 
-	s.tab('engine', _('Main path'), _('Select the primary acceleration engine.'));
-	s.tab('experience', _('Experience tuning'), _('NAT and TCP settings.'));
+	s.tab('engine', _('Ruta principal'), _('Selecciona el motor principal de aceleración.'));
+	s.tab('experience', _('Optimización de experiencia'), _('Ajustes de NAT y TCP.'));
 
 	if (showMediatekHnat)
-		s.tab('hnat', _('HNAT advanced'), _('MediaTek HNAT specific settings.'));
+		s.tab('hnat', _('Opciones avanzadas de HNAT'), _('Ajustes específicos de MediaTek HNAT.'));
 
-	o = s.taboption('engine', form.ListValue, 'fastpath', _('Main path'),
-		_('Choose the acceleration method to use.'));
-	o.value('disabled', _('Disable'));
+	o = s.taboption('engine', form.ListValue, 'fastpath', _('Motor principal de aceleración'),
+		_('Selecciona el método de aceleración.'));
+	o.value('disabled', _('Deshabilitar'));
 	if (showFlowOffloading)
-		o.value('flow_offloading', _('Flow offloading'));
+		o.value('flow_offloading', _('Flow Offloading'));
 	if (showFastClassifier)
-		o.value('fast_classifier', _('Fast classifier'));
+		o.value('fast_classifier', _('Fast Classifier'));
 	if (showShortcutFeCm)
-		o.value('shortcut_fe_cm', _('SFE connection manager'));
-	o.value('mediatek_hnat', features.hasMEDIATEKHNAT ? _('MediaTek HNAT') : _('MediaTek HNAT (try after save)'));
+		o.value('shortcut_fe_cm', _('Gestor de conexiones SFE'));
+	o.value('mediatek_hnat', features.hasMEDIATEKHNAT ? _('MediaTek HNAT') : _('MediaTek HNAT (intentar al guardar)'));
 	o.validate = function(section, value) {
-		return !features.hqosActive || value === 'mediatek_hnat' || _('请先关闭 HQoS 限速服务。');
+		if (features.eqosActive && value !== 'mediatek_hnat')
+			return _('Desactiva primero EQoS antes de cambiar el motor.');
+		if ((value === 'flow_offloading' && !features.hasFLOWOFFLOADING) ||
+			(value === 'fast_classifier' && !features.hasFASTCLASSIFIER) ||
+			(value === 'shortcut_fe_cm' && !features.hasSHORTCUTFECM))
+			return _('Este motor no está incluido; elige uno disponible.');
+		return true;
 	};
 	o.default = config.fastpath || 'disabled';
 	o.widget = 'select';
 	o.rmempty = false;
 	var engineStatus = {
 		'disabled': {
-			label: _('Off'),
+			label: _('Desactivado'),
 			cls: 'is-neutral',
-			title: _('Disable acceleration offloading'),
-			hint: _('No additional acceleration; network and Wi-Fi will run with system defaults.')
+			title: _('Desactivar aceleración'),
+			hint: _('Sin aceleración extra; la red y el Wi-Fi funcionan en modo estándar.')
 		},
 		'flow_offloading': {
-			label: _('Legacy option'),
+			label: _('Opción heredada'),
 			cls: 'is-warning',
-			title: _('Flow Offloading is a legacy option for backward compatibility.'),
-			hint: _('Kept for legacy configs; current firmware prefers HNAT, skips automatically if unsupported.')
+			title: _('Flow Offloading es una opción heredada de compatibilidad.'),
+			hint: _('Mantenido por compatibilidad; este firmware prioriza HNAT.')
 		},
 		'fast_classifier': {
-			label: _('Legacy option'),
+			label: _('Opción heredada'),
 			cls: 'is-warning',
-			title: _('Fast Classifier is a legacy option for backward compatibility.'),
-			hint: _('Current firmware doesn\'t provide Fast Classifier; it will be skipped if unavailable.')
+			title: _('Fast Classifier es una opción heredada de compatibilidad.'),
+			hint: _('Módulo Fast Classifier no incluido en este firmware.')
 		},
 		'shortcut_fe_cm': {
-			label: _('Legacy option'),
+			label: _('Opción heredada'),
 			cls: 'is-warning',
-			title: _('SFE connection manager is a legacy option for backward compatibility.'),
-			hint: _('Current firmware doesn\'t provide SFE CM; it will be skipped if unavailable.')
+			title: _('El gestor SFE es una opción heredada de compatibilidad.'),
+			hint: _('Módulo SFE no incluido en este firmware.')
 		},
 		'mediatek_hnat': {
-			label: features.hasMEDIATEKHNAT ? _('Recommended') : _('Pending load'),
+			label: features.hasMEDIATEKHNAT ? _('Recomendado') : _('Pendiente de cargar'),
 			cls: features.hasMEDIATEKHNAT ? 'is-ok' : 'is-warning',
-			title: features.hasMEDIATEKHNAT ? _('MediaTek HNAT is available, suitable for MT7988 hardware acceleration.') : _('MediaTek HNAT not detected; will attempt to load after save.'),
-			hint: features.hasMEDIATEKHNAT ? _('MediaTek HNAT (PPE + WED + HNAT) bypasses CPU for direct hardware forwarding, recommended as the primary acceleration engine.') : _('HNAT module not detected; will try loading after save, network unaffected if it fails.')
+			title: features.hasMEDIATEKHNAT ? _('MediaTek HNAT disponible; ideal para aceleración hardware en MT7988.') : _('MediaTek HNAT no detectado ahora; se intentará cargar al guardar.'),
+			hint: features.hasMEDIATEKHNAT ? _('MediaTek HNAT (PPE + WED + HNAT): reenvío por hardware sin pasar por CPU (recomendado).') : _('Módulo HNAT no detectado aún; se intentará cargar al guardar.')
 		}
 	};
 	var updateEngineStatus = function(container, value) {
@@ -1149,48 +1141,48 @@ function buildForm(features, config) {
 		return value === 'disabled' || value === 'flow_offloading' || value === 'fast_classifier' ||
 			value === 'shortcut_fe_cm' || value === 'mediatek_hnat'
 				? true
-				: _('Invalid primary acceleration engine');
+				: _('Motor principal no válido');
 	};
 
 	if (showFlowOffloading) {
-		o = s.taboption('engine', form.Flag, 'fastpath_fo_hw', _('Enable hardware flow offloading'),
-			_('Enable when hardware supports it.'));
+		o = s.taboption('engine', form.Flag, 'fastpath_fo_hw', _('Habilitar descarga por hardware'),
+			_('Activar si el hardware lo soporta.'));
 		o.default = o.disabled;
 		o.rmempty = false;
 		o.depends('fastpath', 'flow_offloading');
 	}
 
 	if (showFastClassifier) {
-		o = s.taboption('engine', form.Flag, 'fastpath_fc_br', _('Enable bridge acceleration'),
-			_('May affect bridge-mode VPN.'));
+		o = s.taboption('engine', form.Flag, 'fastpath_fc_br', _('Habilitar aceleración de puente'),
+			_('Puede afectar a VPN en modo puente.'));
 		o.default = o.disabled;
 		o.rmempty = false;
 		o.depends('fastpath', 'fast_classifier');
 
 		if (features.hasIPV6) {
-			o = s.taboption('engine', form.Flag, 'fastpath_fc_ipv6', _('Enable IPv6 for Fast classifier'),
-				_('Enable IPv6 acceleration.'));
+			o = s.taboption('engine', form.Flag, 'fastpath_fc_ipv6', _('Activar IPv6 para Fast classifier'),
+				_('Habilitar aceleración IPv6.'));
 			o.default = o.disabled;
 			o.rmempty = false;
 			o.depends('fastpath', 'fast_classifier');
 		}
 	}
 
-	o = s.taboption('experience', form.ListValue, 'fullcone', _('Full cone NAT'),
-		_('Enable for gaming or P2P needs.'));
-	o.value('0', _('Disable'));
+	o = s.taboption('experience', form.ListValue, 'fullcone', _('Full Cone NAT'),
+		_('Activar si lo requieren juegos o P2P.'));
+	o.value('0', _('Deshabilitar'));
 	if (features.hasXTFULLCONENAT || config.fullcone === '1')
 		o.value('1', _('XT_FULLCONE_NAT'));
-	  o.value('2', _('Boardcom_FULLCONE_NAT'));
-	  o.default = config.fullcone || getDefaultFullcone(features);
-	  o.widget = 'select';
-	  o.rmempty = false;
+	o.value('2', _('Boardcom_FULLCONE_NAT'));
+	o.default = config.fullcone || getDefaultFullcone(features);
+	o.widget = 'select';
+	o.rmempty = false;
 
 	if (tcpccaOptions.indexOf(config.tcpcca) < 0)
 		tcpccaOptions.push(config.tcpcca);
 
-	o = s.taboption('experience', form.ListValue, 'tcpcca', _('TCP congestion control algorithm'),
-		_('Choose TCP congestion control algorithm. BBR for high-bandwidth links, CUBIC is the kernel default, Reno for best compatibility.'));
+	o = s.taboption('experience', form.ListValue, 'tcpcca', _('Algoritmo de congestión TCP'),
+		_('Elige algoritmo TCP: BBR para alto ancho de banda, CUBIC por defecto, Reno para compatibilidad.'));
 	tcpccaOptions.forEach(function(item) {
 		var label;
 		switch (String(item).toLowerCase()) {
@@ -1213,129 +1205,40 @@ function buildForm(features, config) {
 	o.rmempty = false;
 
 	if (showMediatekHnat) {
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat', _('Enable ethernet HNAT'),
-			_('Enable MediaTek HNAT hook_toggle; turboacc service writes kernel toggle after save & apply.'));
+		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat', _('Habilitar HNAT cableado'),
+			_('Activa hook_toggle de MediaTek HNAT al guardar y aplicar.'));
 		o.validate = function(section, value) {
-			return !features.hqosActive || value === '1' || _('请先关闭 HQoS 限速服务。');
+			return !features.eqosActive || value === '1' ||
+				_('EQoS está usando HNAT; desactiva primero el servicio EQoS.');
 		};
 		o.default = o.enabled;
 		o.rmempty = false;
 		o.depends('fastpath', 'mediatek_hnat');
 
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat_v6', _('Enable ethernet IPv6 HNAT'),
-			_('Enable IPv6 HNAT.'));
+		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat_v6', _('Habilitar HNAT IPv6 cableado'),
+			_('Habilitar HNAT para IPv6.'));
 		o.default = o.enabled;
 		o.rmempty = false;
 		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
 
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat_guest', _('Enable HNAT guest interface'),
-			_('Enable hardware offloading for Guest Network.'));
-		o.default = o.enabled;
-		o.rmempty = false;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
-
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat_macvlan', _('Enable ethernet HNAT for MACVLAN WAN device'),
-			_('Enable hardware offloading for macvlan (sing wan only).'));
-		o.default = o.disabled;
-		o.rmempty = false;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
-
-		o = s.taboption('hnat', form.Value, 'fastpath_mh_eth_hnat_bind_rate', _('HNAT bind rate threshold (pps)'),
-			_('Default 30.'));
+		o = s.taboption('hnat', form.Value, 'fastpath_mh_eth_hnat_bind_rate', _('Umbral de enlace HNAT (pps)'),
+			_('Por defecto 30.'));
 		o.optional = true;
-		o.datatype = 'range(0,65535)';
+		o.datatype = 'range(1,30)';
 		o.placeholder = '30';
 		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
 
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_update_nfct', _('Enable HNAT (nf_conntrack) counter update'),
-		  _('Update HNAT counter to nf_conntrack, Traffic monitoring plugins may need to be enabled, May impact performance.'));
-		o.default = o.enabled;
-		o.optional = true;
-		o.depends('fastpath', 'mediatek_hnat');
-
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_dpi_using', _('Enable software deep packet inspection'),
-			_('Software deep packet inspection temporarily bypasses hardware HNAT acceleration.'));
-		o.default = o.disabled;
-		o.optional = true;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_update_nfct: '1' });
-
-		o = s.taboption('hnat', form.Value, 'fastpath_mh_dpi_limit', _('DPI Threshold (bytes)'),
-			_('The threshold for allowing DPI to bypass HNAT hardware acceleration is set to 45000 bytes by default.'));
-		o.optional = true;
-		o.datatype = 'range(4096, 104857600)';
-		o.placeholder = '45000';
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_dpi_using: '1' });
-
-		o = s.taboption('hnat', form.ListValue, 'fastpath_ppe_gmac_cpu_port', _('PPE Default CPU Port for GMACs'),
-			_('WARNING: High risk setting. Wrong value may cause network outage. PDMA(0) works for all MT798x, TDMA(10) for MT7988/MT7987.'));
-		o.value('0', _('All MT798x (PDMA)'));
-		o.value('10', _('MT7988/MT7987 (TDMA)'));
-		o.default = '0';
-		o.optional = true;
-		o.depends('fastpath', 'mediatek_hnat');
-
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat_mcast', _('Enable Multicast HNAT'),
-			_('Enable HNAT hardware offloading for Multicast.'));
-		o.default = o.disabled;
-		o.optional = true;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
-
-		o = s.taboption('hnat', form.DynamicList, 'fastpath_mh_mcast_blist', _('Multicast Blacklist'),
-			_('Multicast addresses that bypass HNAT hardware acceleration, Automatic detection of IPv4/IPv6 addition and deletion.'));
-		o.optional = true;
-		o.placeholder = '';
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat_mcast: '1' });
-
-		o = s.taboption('hnat', form.Value, 'fastpath_mh_skip_vid', _('Skip Specific VLAN'),
-			_('Skipping specific VLANs is suitable for scenarios like IPTV that require bypassing hardware HNAT acceleration. Format: 10>20>100, with a maximum of 16.'));
-		o.optional = true;
-		o.placeholder = '';
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
-
-		o = s.taboption('hnat', form.ListValue, 'fastpath_mh_eth_hnat_l2br', _('Enable L2_BRIDGE HNAT'),
-			_('Enable HNAT hardware offloading for L2_BRIDGE (LAN-to-LAN), only supported on MT7987.'));
-		o.value('0', _('Disabled'));
-		o.value('1', _('Learning mode: PPE automatically learns and creates entries'));
-		o.value('2', _('Look-up mode: PPE only checks without creating new entries'));
-		o.default = '0';
-		o.optional = true;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
-
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_l4s', _('Enable L4S Offload'),
-			_('L4S (Low Latency, Low Loss, Scalable throughput) congestion control is suitable for low-latency scenarios such as gaming, Currently only support MT7988(NPU).'));
-		o.default = o.disabled;
-		o.optional = true;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
-
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_eth_hnat_tnl', _('Enable Tunnel Offload'),
-			_('Enable HNAT Tunnel Offload for VXLAN, Currently only support MT7988(NPU).'));
-		o.default = o.disabled;
-		o.optional = true;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
-
-		o = s.taboption('hnat', form.Flag, 'fastpath_mh_xlat', _('Enable 464XLAT Offload'),
-			_('Enable 464XLAT (IPv4 over IPv6) hardware offload.'));
-		o.default = o.disabled;
-		o.optional = true;
-		o.depends({ fastpath: 'mediatek_hnat', fastpath_mh_eth_hnat: '1' });
 	}
-
-/*var origApply = m.apply;
-	m.apply = function() {
-		return origApply.call(this).then(function() {
-			return fs.exec('/etc/init.d/turboacc', [ 'reload' ]);
-		});
-	}; */
 
 	return m;
 }
 
 function renderStyle() {
 	return E('style', [
-		/* ===== Core variables - light ===== */
+		/* ===== Core variables – light ===== */
 		'.ta-page{display:flex;flex-direction:column;gap:16px;padding-top:14px;--ta-bg:linear-gradient(180deg,#f3f6fb,#eef3f8);--ta-panel-bg:linear-gradient(180deg,rgba(255,255,255,.96),rgba(250,252,255,.98));--ta-panel-border:rgba(210,222,237,.95);--ta-panel-border-soft:rgba(225,233,243,.96);--ta-shadow:0 8px 18px rgba(114,131,159,.08);--ta-text:#1f3150;--ta-text-strong:#0d1a33;--ta-text-muted:#6f84a4;--ta-chip:#304762;--ta-chip-bg:rgba(237,242,248,.95);--ta-chip-border:rgba(214,224,237,.95);--ta-info:#5878a6;--ta-info-bg:rgba(241,245,250,.96);--ta-good:#17786a;--ta-good-bg:rgba(220,244,234,.98);--ta-warn:#b87812;--ta-warn-bg:rgba(255,243,214,.98);--ta-danger:#b0374f;--ta-danger-bg:rgba(255,228,234,.95);--ta-accent:#5c6ddb;--ta-accent-bg:rgba(232,237,255,.98);--ta-hero-orb:none;--ta-hero-badge:linear-gradient(145deg,#2d5ce9,#4c96ef);--ta-button-bg:linear-gradient(180deg,#ffffff,#f7f9fc);--ta-button-primary:linear-gradient(90deg,#19959c,#5470ef);--ta-button-shadow:0 10px 18px rgba(84,112,239,.16)}',
 
-		/* ===== Dark mode - .ta-dark class ===== */
+		/* ===== Dark mode – .ta-dark class ===== */
 		'.ta-page.ta-dark,.ta-dark{--ta-bg:linear-gradient(180deg,rgba(10,16,28,.99),rgba(8,13,23,.99));--ta-panel-bg:linear-gradient(180deg,rgba(19,29,44,.98),rgba(13,22,35,.99));--ta-panel-border:rgba(120,146,188,.22);--ta-panel-border-soft:rgba(120,146,188,.14);--ta-shadow:0 14px 30px rgba(0,0,0,.28);--ta-text:#cbd8ea;--ta-text-strong:#eef4ff;--ta-text-muted:#8fa4c0;--ta-chip:#e0ecff;--ta-chip-bg:rgba(114,157,232,.16);--ta-chip-border:rgba(114,157,232,.22);--ta-info:#b0cdf0;--ta-info-bg:rgba(114,157,232,.12);--ta-good:#bbf7d0;--ta-good-bg:rgba(16,185,129,.20);--ta-warn:#fde68a;--ta-warn-bg:rgba(245,158,11,.20);--ta-danger:#fecaca;--ta-danger-bg:rgba(239,68,68,.20);--ta-accent:#ede9fe;--ta-accent-bg:rgba(139,92,246,.20);--ta-hero-orb:none;--ta-hero-badge:linear-gradient(145deg,#1e3a8a,#2563eb 52%,#0891b2);--ta-button-bg:linear-gradient(180deg,rgba(30,42,60,.98),rgba(18,28,42,.98));--ta-button-primary:linear-gradient(90deg,#0f766e,#2563eb);--ta-button-shadow:0 12px 22px rgba(0,0,0,.28)}',
 
 		/* ===== Force dark via Argon body/html selectors (higher specificity) ===== */

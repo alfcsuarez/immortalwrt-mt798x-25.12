@@ -1624,6 +1624,8 @@ function mtwifi_cfg_setup(argv)
                 set_dat(dats, apidx, "RekeyMethod", "DISABLE")
             elseif authmode ~= "OPEN" and (authmode ~= "OWE" or v.config.wpa_group_rekey ~= nil) then
                 set_dat(dats, apidx, "RekeyMethod", "TIME")
+            else
+                set_dat(dats, apidx, "RekeyMethod", "DISABLE")
             end
 
             apidx = apidx + 1
