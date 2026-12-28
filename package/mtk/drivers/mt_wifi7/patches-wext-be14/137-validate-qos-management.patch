@@ -2,20 +2,7 @@ Subject: [PATCH] wifi7: validate MSCS descriptors and WAPP EPCS EDCA updates
 
 --- a/mt_wifi/common/qos.c
 +++ b/mt_wifi/common/qos.c
-@@ -672,9 +672,11 @@
- 	struct classifier_parameter cs_param;
- 	UCHAR *ptr = buf;
- 	UCHAR leftlen = buflen;
- 	UCHAR subielen = 0;
--
-+
-+	if (!buf || !srcAddr || buflen < 8)
-+		return 0;
- 	if ((*ptr) == IE_EXTENSION_ID_MSCS_DESC) {
- 		ptr++;
- 		leftlen--;
- 	} else
-@@ -695,19 +697,22 @@
+@@ -704,23 +704,23 @@
  	cs_param.requet_type = *ptr;
  	cs_param.up_bitmap = *(ptr + 1);
  	cs_param.up_limit = (*(ptr + 2)) & 0x07;
@@ -29,20 +16,24 @@ Subject: [PATCH] wifi7: validate MSCS descriptors and WAPP EPCS EDCA updates
  		indicate_mscs_classifier_parameter(pAd, wdev, (UCHAR *)&cs_param, sizeof(cs_param));
  		return 0;
  	}
--	while ((*ptr) == IE_WLAN_EXTENSION && (*(ptr + 2)) == IE_EXTENSION_ID_TCLAS_MASK) {
+-	while (leftlen >= 4 && (*ptr) == IE_WLAN_EXTENSION &&
+-	       (*(ptr + 2)) == IE_EXTENSION_ID_TCLAS_MASK) {
 +	while (leftlen >= 3 && *ptr == IE_WLAN_EXTENSION &&
 +	       ptr[2] == IE_EXTENSION_ID_TCLAS_MASK) {
  		subielen = *(ptr + 1);
  		ptr += 2;
  		leftlen -= 2;
--		if (subielen > leftlen)
+-		if (subielen < 2 || subielen > leftlen)
 -			break;
 +		if (subielen < 3 || subielen > leftlen)
 +			return 0;
  		if ((*(ptr+1)) == MSCS_CLASSIFIER_TYPE4) {
+-			if (subielen < 3)
+-				break;
  			cs_param.cs.header.cs_type = *(ptr + 1);
  			cs_param.cs.header.cs_mask = *(ptr + 2);
-@@ -1568,13 +1573,27 @@
+ 			indicate_mscs_classifier_parameter(pAd, wdev,
+@@ -1603,12 +1603,26 @@
  		"EPCS STA: %pM, %s\n", sta->mac, sta->state ? "Enabled" : "Torndown");
  
  	pEntry = MacTableLookupForTx(pAd, sta->mac, wdev);
@@ -53,8 +44,7 @@ Subject: [PATCH] wifi7: validate MSCS descriptors and WAPP EPCS EDCA updates
  			"can't find STA(%pM) Entry.\n", sta->mac);
  		return;
  	}
--
-+
+ 
 +	/* WAPP owns authorization. Never grant priority on capability alone. */
 +	if (sta->state == STATE_EPCS_ENABLED) {
 +		if (pEntry->Sst != SST_ASSOC ||
@@ -71,11 +61,10 @@ Subject: [PATCH] wifi7: validate MSCS descriptors and WAPP EPCS EDCA updates
  	epcsEntry = alloc_epcs_entry(sta->mac, pEntry->wcid);
  	if (!epcsEntry) {
  		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
- 			"alloc epcs entry failed.\n");
-@@ -1610,22 +1629,24 @@
+@@ -1645,22 +1659,25 @@
  				i, sta->wmmpe[j].cwmin, sta->wmmpe[j].cwmax, sta->wmmpe[j].aifsn, sta->wmmpe[j].txop);
  		}
--
+ 
 -		fill_epcs_entry(sta->mac, epcs_cmd.u2WlanIdx, epcs_cmd.u2Idx);
  	} else if (epcsEntry->flag == EPCS_ENTRY_VALID) {
  		memset(&epcs_cmd, 0, sizeof(epcs_cmd));
