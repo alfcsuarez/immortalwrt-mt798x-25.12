@@ -16,6 +16,10 @@ def _unique(pairs):
 def load_exchange(path):
     with open(path, "rb") as stream:
         data = stream.read(262145)
+    return decode_exchange(data)
+
+
+def decode_exchange(data):
     if len(data) > 262144:
         raise ValueError("oversized AFC message")
     return json.loads(data, object_pairs_hook=_unique, parse_constant=_reject)

@@ -225,3 +225,13 @@ UCG 可按 SSID 下发 BSS 转换（802.11v）、UAPSD、DTIM、组密钥更新�
 - expiry_raw 原样保留驱动数值。缺少可信授权服务及时间基准，无法确认有效期。grant_verified 和 auto_sp 固定为 false。当前 WEXT 固件不使用此快照改变发射功率。
 
 可选用法 `be14-ucg-status --watch-radio-policy rax0 request.json response.json`。仅在前台离线比对单条 AFC 1.4 请求及应答，无需上传文件。使用应答中的 UTC 到期时间和本机时钟，提前 5 分钟提示，过期后不再输出离线频率。仅与驱动核对 20 MHz。另列响应明确给出的 40/80/160/320 MHz 中心频率与上限。提供频率区间时必须完整覆盖，多个上限取较小值。只读文件不验证设备位置、服务端身份或硬件能力，不能替代 AFC 服务。请求可能包含位置及设备标识，请限制文件权限。
+
+### AFC 在线查询与 EML 运行限制
+
+默认没有在线查询配置，不启动常驻进程。独立的 `be14-afc` 服务只查询和复核应答，不向射频写功率。不要把服务凭据、设备序列号或位置提交到仓库或打进镜像。只有运营方已核准设备和位置时才配置。
+
+- 使用 root 独占的 0600 普通文件 `/etc/be14-afc.json`。字段包括布尔值 `enabled`、`auto_sp`（缺省 false）、6 GHz AP 的 `interface` 与小写 `bssid`、无查询参数的 HTTPS `endpoint` 和定位失效 Unix 秒数 `location_valid_until`（未来 30 秒至 24 小时）。提供 `token` 或配对的 `cert`、`key` 文件路径，可选 `ca`。证书及密钥路径均限 /etc 下的 root 独占普通文件。
+- `inquiry` 是运营方提供的单条 AFC 1.4 请求对象，含 deviceDescriptor、一个 certificationId、location 的 ellipse 和 elevation，以及 inquiredFrequencyRange 或 inquiredChannels。每次查询生成新 requestId。拒绝重定向。配置或位置更新后重启该服务。
+- 使用 `/etc/init.d/be14-afc restart` 加载配置，`be14-ucg-status --afc` 读取结果，`logread -e be14-afc` 检查事件。系统须已收到校时通知。查询失败按 30 秒至 15 分钟退避，旧结果失效。有效期取回复、定位和 12 小时上限中的最短值，约在 80% 时刷新。进程退出、时钟跳变、配置或 AP 变化均不沿用旧结果。运行文件放在 /var/run，不持久化授权。
+- response_received 仅说明完成在线交换。当前 WEXT 缺少原子功率表提交、固件到期停发及确认接口，即使请求 auto_sp 也保持关闭。不会自动改变国家码、信道、LPI 或其他无线设置。
+- 私有 MCU 的 STA_REC 0x29 仅定义 EMLSR。驱动屏蔽不具备执行路径的 AP EMLMR 通告并隔离 MR 通知。终端能力、DAT 配置和实际工作模式分别报告。不能从终端支持推断 AP 已运行 MR。

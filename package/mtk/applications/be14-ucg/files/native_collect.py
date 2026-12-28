@@ -178,7 +178,8 @@ def radio_policy(iface):
     channel, eml, six, compiled, device, phase, code, expiry = struct.unpack_from("<6BHI", buf, 10)
     result = dict(bssid=ap.hex(":"), channel=channel,
                   eml_config=("disabled", "emlsr", "emlmr")[eml],
-                  emlmr_operational=None, six_ghz=bool(six))
+                  emlmr_operational=None, emlmr_control=False,
+                  emlmr_blocked="no_mr_starec_or_ack", six_ghz=bool(six))
     if not six:
         return result
     # Mirror the HE operation field selection, not a measured RF power.

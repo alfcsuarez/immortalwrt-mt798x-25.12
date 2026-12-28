@@ -81,6 +81,10 @@ def ipv6_status():
 
 
 def main():
+    if sys.argv[1:] == ["--afc"]:
+        from afc_online import status
+        print(json.dumps(status(), separators=(",", ":")))
+        return
     if sys.argv[1:2] in (["--radio-policy"], ["--watch-radio-policy"]):
         from native_collect import radio_policy
         import time
