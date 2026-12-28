@@ -598,7 +598,26 @@ local function snapshot()
                 return dat or nil
             end
             if req.op == "overview" and req.radio_details and next(live) then
-                mu_profile = mu().profile(radio_profile(), row.applied_htmode)
+                local profile = radio_profile()
+                mu_profile = mu().profile(profile, row.applied_htmode)
+                -- Report only the configured edge mask, never infer active
+                -- subchannels from the nominal 320 MHz operating width.
+                if code == "6e" and profile and (row.applied_htmode or ""):match("^EHT320") then
+                    local value = ("\n" .. profile):match("\nEht240Bitmap=(%d+)\r?\n")
+                    if value == "61440" or value == "15" then
+                        row.puncture_config = tonumber(value)
+                    end
+                end
+                if eht then
+                    local policy = {}
+                    for _, key in ipairs({"eht_emlsr", "eht_eml_timeout", "eht_eml_omn", "eht_t2lm"}) do
+                        local value = tonumber(radio.config[key])
+                        if value and value >= 0 and value % 1 == 0 and
+                           (value <= 1 or (key == "eht_eml_timeout" and value <= 10) or
+                            (key == "eht_t2lm" and value == 3)) then policy[key] = value end
+                    end
+                    if next(policy) then row.mlo_policy = policy end
+                end
             end
             local options, new, managed = {}, nil, {}
             if automatic or req.op == "overview" then

@@ -8,6 +8,8 @@ import struct
 def _load(path):
     library = CDLL(str(path))
     library.be14_peers.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
+    if hasattr(library, "be14_link_details"):
+        library.be14_link_details.argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
     library.be14_survey.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
     if hasattr(library, "be14_airtime"):
         library.be14_airtime.argtypes = library.be14_survey.argtypes
@@ -151,6 +153,49 @@ def _iface(name):
     if isinstance(name, str) and name.isascii() and "\0" not in name:
         return name.encode()
     return b""
+
+
+def link_details(iface):
+    """Read BML9 on demand. Active means enabled by the driver's TID maps."""
+    name = _iface(iface)
+    if (not hasattr(library, "be14_link_details") or not 0 < len(name) < 16
+            or b"/" in name or name in (b".", b"..")):
+        return []
+    from socket import socket, AF_INET, SOCK_DGRAM
+    try:
+        ap = _mac((Path("/sys/class/net") / iface / "address").read_text().strip())
+        if not ap:
+            return []
+        buf = create_string_buffer(65535)
+        with socket(AF_INET, SOCK_DGRAM) as sock:
+            n = library.be14_link_details(sock.fileno(), name, ap, buf, len(buf))
+    except (OSError, ValueError):
+        return []
+    if not 0 < n <= 544:
+        return []
+    _, cookie = _HEADER.unpack_from(buf)
+    detail = struct.Struct("<6s6s6sBQQBBBBHHHBB")
+    seen, owners, result = set(), set(), []
+    for i in range(n):
+        (bssid, link, owner, role, generation, ticket, setup, _, link_id, caps,
+         valid, active, nstr, dl, ul) = detail.unpack_from(buf, _HEADER.size + i * detail.size)
+        if link in seen:
+            return []
+        seen.add(link)
+        if role != 2:
+            continue
+        if owner in owners:
+            return []
+        owners.add(owner)
+        row = dict(bssid=bssid.hex(":"), link_mac=link.hex(":"), mld_mac=owner.hex(":"),
+                   cookie=cookie, generation=generation, ticket=ticket, setup=bool(setup),
+                   link_id=link_id, valid_links=valid, active_links=active, nstr_bitmap=nstr,
+                   tid_map_dl=dl, tid_map_ul=ul, emlsr_capable=bool(caps & 1),
+                   emlmr_capable=bool(caps & 2), epcs_capable=bool(caps & 4))
+        if caps & 8:
+            row["mscs_capable"] = True
+        result.append(row)
+    return result
 
 
 class Workspace:

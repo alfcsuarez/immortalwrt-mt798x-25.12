@@ -902,11 +902,48 @@ local function mld_eht_mode(value)
     return type(value) == "string" and modes[value] == true
 end
 
-local function mld_writer_signature(iface)
+-- Radio-wide capabilities must agree on all links of the same chip.
+-- Save the exact original token list in the same atomic DAT transaction.
+local function apply_mlo_policy(cfg, dats, removed)
+    local options = {
+        {"eht_emlsr", "EHT_ApEmlsr_mr", "MloSavedMode", 1},
+        {"eht_eml_timeout", "EHT_ApEmlsr_mr_trans_to", "MloSavedTimeout", 10},
+        {"eht_eml_omn", "EHT_ApEmlsr_mr_OMN", "MloSavedOmn", 1},
+        {"eht_t2lm", "EHT_ApT2lmNegoSupport", "MloSavedMapping", 3}
+    }
+    for _, opt in ipairs(options) do
+        local value, key, saved = cfg[opt[1]], opt[2], opt[3]
+        if value ~= nil and value ~= "" then
+            value = tostring(value)
+            if not value:match("^%d+$") or tonumber(value) > opt[4]
+                or (opt[1] == "eht_t2lm" and value == "2")
+                or tostring(tonumber(value)) ~= value then return false end
+            if not dats[saved] then dats[saved] = dats[key] or "absent" end
+            local tokens = {}
+            for i = 1, dats.BssidNum do tokens[i] = value end
+            dats[key] = table.concat(tokens, ";")
+        elseif dats[saved] then
+            if dats[saved] == "absent" then
+                dats[key] = nil
+                table.insert(removed, key)
+            else
+                dats[key] = dats[saved]
+            end
+            dats[saved] = nil
+            table.insert(removed, saved)
+        end
+    end
+    return true
+end
+
+local function mld_writer_signature(iface, radio)
     local security = defs.security(iface)
     if not security then return nil end
     local signature = defs.security_signature(security)
     signature[#signature + 1] = tostring(iface.ssid or "")
+    for _, key in ipairs({"eht_emlsr", "eht_eml_timeout", "eht_eml_omn", "eht_t2lm"}) do
+        signature[#signature + 1] = tostring(radio[key] or "")
+    end
     return signature
 end
 
@@ -977,7 +1014,7 @@ local function validate_mld_groups(cfg)
                 if network == nil and type(item.section) == "string" then
                     network = cursor:get("wireless", item.section, "network")
                 end
-                add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface), network)
+                add_mld_member(groups, group, mld_writer_signature(iface, config), mld_legacy_boolean(iface), network)
             end
         end
     end
@@ -1010,7 +1047,7 @@ local function validate_mld_groups(cfg)
                         if not defs.allows_mlo(iface.phymode) then
                             return false, nil, "PHY_MODE_MLO_CONFLICT"
                         end
-                        add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface), iface.network)
+                        add_mld_member(groups, group, mld_writer_signature(iface, cursor:get_all("wireless", device) or {}), mld_legacy_boolean(iface), iface.network)
                     end
                 end
             end
@@ -1417,6 +1454,10 @@ function mtwifi_cfg_setup(argv)
     -- profile token, while an explicit group is written in the AP loop below.
     local be14 = dev.INDEX == "MT7990"
     local removed_pp = {}
+    if be14 and not apply_mlo_policy(cfg.config, dats, removed_pp) then
+        nixio.syslog("err", "mtwifi-cfg: invalid EML or T2LM policy")
+        return false, 75
+    end
     for k,v in pairs(defs.vif_cfgs) do
         if be14 and (k:match("^PpOfdma") or k:match("^PpMuMimo")) then
             -- The BE14 firmware rejects PP MU overrides. Use normal MU controls.

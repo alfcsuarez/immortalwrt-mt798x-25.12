@@ -229,6 +229,56 @@ static int read_table(int fd, const char *name, const uint8_t *ap, int version,
 	return n;
 }
 
+/* BML9 is a diagnostics-only view. Keep it outside the normal peer census
+ * and never retry it through a legacy ioctl. All masks use protocol IDs. */
+struct link_detail {
+	uint8_t ap[6];
+	struct identities id;
+	uint8_t link_id, caps, valid[2], active[2], nstr[2], dl, ul;
+} __attribute__((packed));
+_Static_assert(sizeof(struct link_detail) == 47, "BML9 wire size");
+
+static unsigned detail_mask(const uint8_t p[2])
+{
+	return p[0] | ((unsigned)p[1] << 8);
+}
+
+int be14_link_details(int fd, const char *name, const uint8_t *ap, void *work, size_t size)
+{
+	struct header *h = work;
+	const struct link_detail *rows = (const struct link_detail *)(h + 1);
+	const int cap = sizeof(*h) + MAX_PEERS * sizeof(*rows);
+	if (size < UINT16_MAX || !valid_mac(ap) || !advertised(PARAM "link_details_abi"))
+		return -1;
+	memset(work, 0, cap);
+	int n = get(fd, name, TABLE, 0x4d3d, work, cap);
+	if (n < (int)sizeof(*h) || memcmp(h->magic, "BML9", 4) || !nonzero(h->cookie, 8))
+		return -1;
+	n -= sizeof(*h);
+	if (n % sizeof(*rows))
+		return -1;
+	n /= sizeof(*rows);
+	for (int i = 0; i < n; i++) {
+		const struct link_detail *r = &rows[i];
+		struct peer peer = {.id = r->id};
+		if (memcmp(ap, r->ap, 6) || !valid_peer(&peer, ap, 2))
+			return -1;
+		if (r->id.role != 2) {
+			if (nonzero((const uint8_t *)r + 35, sizeof(*r) - 35))
+				return -1;
+			continue;
+		}
+		unsigned valid = detail_mask(r->valid), active = detail_mask(r->active);
+		unsigned nstr = detail_mask(r->nstr);
+		if (r->link_id >= 16 || r->id.setup > 1 || (r->caps & ~15u) ||
+		    !(valid & (1u << r->link_id)) || __builtin_popcount(valid) != r->id.links ||
+		    ((active | nstr) & ~valid) || (nstr & (1u << r->link_id)) ||
+		    !!(active & (1u << r->link_id)) != !!(r->dl | r->ul))
+			return -1;
+	}
+	return n;
+}
+
 static int addresses(int fd, const char *name, const uint8_t *ap, bool dual, bool ipv4,
                      struct table *t, struct index *idx)
 {

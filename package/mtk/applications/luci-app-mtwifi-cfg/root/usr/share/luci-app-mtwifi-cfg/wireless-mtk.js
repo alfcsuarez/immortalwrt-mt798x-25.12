@@ -2647,6 +2647,43 @@ return view.extend({
 						this.write(section_id, this.enabled);
 					};
 
+					if (ifmode == 'ap') {
+						// Reuse the chip topology lookup. No extra process per control.
+						const topology = o;
+						const loadTopology = topology.load;
+						let pendingTopology;
+						topology.load = function(id) {
+							return pendingTopology || (pendingTopology = loadTopology.call(this, id));
+						};
+						const shared = (key, title, choices) => {
+							const field = ss.taboption('advanced', form.ListValue, key, title,
+								_('Applies to all radios on this chip. Existing clients may need to reconnect.'));
+							add_dep_eht_radio_feature(field);
+							field.value('', _('Use profile setting'));
+							choices.forEach(([value, label]) => field.value(value, label));
+							field.retain = true;
+							field.rmempty = true;
+							field.load = id => topology.load(id).then(() => field.cfgvalue(id));
+							field.cfgvalue = id => uci.get('wireless', id, key) || '';
+							field.write = function(id, value) {
+								const owner = topology.whnatOwners[id];
+								if (!owner) throw new Error(_('Failed to load the wireless configuration'));
+								Object.keys(topology.whnatOwners).forEach(device => {
+									if (topology.whnatOwners[device] !== owner || uci.get('wireless', device, 'type') !== 'mtwifi') return;
+									if (value) uci.set('wireless', device, key, value);
+									else uci.unset('wireless', device, key);
+								});
+							};
+							field.remove = id => { if (field.cfgvalue(id)) field.write(id, ''); };
+						};
+						const toggles = [['1', _('Enabled')], ['0', _('Disabled')]];
+						shared('eht_emlsr', _('EMLSR support'), toggles);
+						shared('eht_eml_timeout', _('EML transition timeout (code)'), Array.from({length: 11}, (_, i) => [String(i), String(i)]));
+						shared('eht_eml_omn', _('EML operating mode notification'), toggles);
+						shared('eht_t2lm', _('TID-to-link negotiation'),
+							[['0', _('Disabled')], ['1', _('Same links for all TIDs')], ['3', _('Per-TID link sets')]]);
+					}
+
 					if (is_dbdc_main)
 					{
 						o = ss.taboption('advanced', form.Value, 'beacon_int', _('Beacon Interval'));
